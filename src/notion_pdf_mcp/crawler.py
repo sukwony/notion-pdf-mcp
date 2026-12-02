@@ -279,6 +279,23 @@ class Indexer:
                 self.s.delete_file(fid)
         self.s.mark_scanned(pid, page.get("last_edited_time", ""))
 
+    def _save_progress(self, st: RunStats, started: float, position: str | None, done: bool = False) -> None:
+        import json
+
+        mins = max((time.time() - started) / 60, 1e-6)
+        total = self.s.get_meta("pages_total_last_full")
+        prog = {
+            "mode": st.mode, "done": done,
+            "elapsed_min": round(mins, 1),
+            "pages_listed": st.pages_listed, "pages_scanned": st.pages_scanned,
+            "pdfs_found": st.pdfs_seen, "pdfs_newly_indexed": st.pdfs_indexed,
+            "pages_per_min": round(st.pages_listed / mins, 1),
+            # 최근 수정 순으로 진행하므로, 이 시각보다 최근에 수정된 페이지는 이미 처리되었다.
+            "processed_back_to": position,
+            "pages_total_estimate": int(total) if total else None,
+        }
+        self.s.set_meta("progress", json.dumps(prog, ensure_ascii=False))
+
     # ---- 실행 ----
     def run(self, full: bool | None = None, rescan: bool = False) -> RunStats:
         started = time.time()
@@ -323,10 +340,13 @@ class Indexer:
                     # 404 등: 스캔 도중 권한·삭제가 바뀐 페이지. 기존 파일을 유지하고 다음 실행에 다시 본다.
                     self.s.db.execute("UPDATE files SET seen_run=? WHERE page_id=?", (run, pid))
                     st.errors.append(f"page {pid}: {e}")
+                if st.pages_listed % 25 == 0:
+                    self._save_progress(st, started, edited)
                 if st.pages_listed % 200 == 0:
                     self.progress(f"페이지 {st.pages_listed}개 확인, PDF {st.pdfs_seen}개 발견")
             # 페이지 단위 오류(404 등)는 해당 파일을 유지한 채 진행했으므로 정리해도 안전하다.
             if full:
+                self.s.set_meta("pages_total_last_full", str(st.pages_listed))
                 st.removed_files, st.removed_pages = self.s.prune(run)
                 self.s.set_meta("last_full_ok", start_iso)
             self.s.set_meta("last_ok_start", start_iso)
@@ -338,6 +358,7 @@ class Indexer:
             st.api_calls = self.n.calls
             st.seconds = round(time.time() - started, 1)
             self.s.set_meta("last_run_end", now_iso())
+            self._save_progress(st, started, None, done=True)
             self.s.set_meta("last_run_stats", str({k: v for k, v in st.__dict__.items() if k != "errors"}))
         self.progress(f"{st.mode} 색인 완료: {st.__dict__}")
         return st

@@ -59,7 +59,17 @@ def index_status() -> dict:
     from .crawler import is_running
 
     st = _store().status()
+    import json
+
     st["running"] = is_running()
+    prog = st["runs"].pop("progress", None)
+    if prog:
+        st["progress"] = json.loads(prog)
+        total = st["progress"].get("pages_total_estimate")
+        rate = st["progress"].get("pages_per_min")
+        if st["running"] and total and rate:
+            remain = max(total - st["progress"]["pages_listed"], 0)
+            st["progress"]["eta_hours"] = round(remain / rate / 60, 1)
     return st
 
 
