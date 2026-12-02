@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -12,6 +13,8 @@ API = "https://api.notion.com/v1"
 NOTION_VERSION = "2025-09-03"
 MIN_INTERVAL = 0.34  # 평균 초당 3회 제한
 MAX_ATTEMPTS = 12
+
+log = logging.getLogger("notion_pdf_mcp")
 
 
 class NotionError(RuntimeError):
@@ -33,6 +36,7 @@ class Notion:
         )
         self._last = 0.0
         self.calls = 0
+        self.throttled = 0
 
     def request(self, method: str, path: str, **kw: Any) -> dict:
         # 잠자기·네트워크 전환 중에도 긴 색인이 중단되지 않도록 넉넉히 재시도한다(최대 약 10분).
@@ -50,7 +54,10 @@ class Notion:
                 time.sleep(min(2**attempt, 120))
                 continue
             if r.status_code == 429 or r.status_code >= 500:
-                time.sleep(float(r.headers.get("Retry-After", min(2**attempt, 120))))
+                delay = float(r.headers.get("Retry-After", min(2**attempt, 120)))
+                self.throttled += 1
+                log.warning("Notion API %s, %.0f초 후 재시도 (%s %s)", r.status_code, delay, method, path)
+                time.sleep(delay)
                 continue
             if r.status_code >= 400:
                 try:

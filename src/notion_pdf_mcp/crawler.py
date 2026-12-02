@@ -264,6 +264,7 @@ class Indexer:
 
     def scan_page(self, page: dict, run: int, st: RunStats) -> None:
         pid = page["id"]
+        t0, c0 = time.time(), self.n.calls
         refs = pdfs_in_properties(page)
         refs += list(self.walk_blocks(pid, pid))
         st.pages_scanned += 1
@@ -278,6 +279,9 @@ class Indexer:
             if fid not in current:
                 self.s.delete_file(fid)
         self.s.mark_scanned(pid, page.get("last_edited_time", ""))
+        took = time.time() - t0
+        if took > 30:
+            log.info("오래 걸린 페이지 %s: %.0f초, API 호출 %d회", pid, took, self.n.calls - c0)
 
     def _save_progress(self, st: RunStats, started: float, position: str | None, done: bool = False) -> None:
         import json
