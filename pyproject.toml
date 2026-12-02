@@ -1,0 +1,24 @@
+[project]
+name = "notion-pdf-mcp"
+version = "0.1.0"
+description = "Index text of PDFs attached in Notion and search it via MCP"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.29.0",
+    "mcp>=2.3,<3",
+    "pymupdf>=2.2",
+]
+
+[project.scripts]
+notion-pdf-mcp = "notion_pdf_mcp:main"
+notion-pdf = "notion_pdf_mcp.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

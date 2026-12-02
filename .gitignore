@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# 색인 데이터·설정은 저장소 밖(~/Library/Application Support/notion-pdf-mcp)에 둔다. 혹시 모를 사본도 제외.
+*.db
+*.db-wal
+*.db-shm
+*.pdf
+config.toml
+*.log

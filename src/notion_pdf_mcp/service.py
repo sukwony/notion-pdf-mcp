@@ -1,0 +1,67 @@
+"""MCP 서버와 CLI 가 함께 쓰는 조회 기능."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from dataclasses import asdict
+
+from .config import db_path, log_path
+from .store import Store
+
+MAX_READ_PAGES = 10
+
+
+def _store() -> Store:
+    return Store(db_path())
+
+
+def search_pdfs(query: str, limit: int = 10) -> dict:
+    limit = max(1, min(int(limit), 50))
+    s = _store()
+    hits = [asdict(h) for h in s.search(query, limit=limit)]
+    out: dict = {"query": query, "results": hits}
+    if not hits and s.get_meta("last_ok_start") is None:
+        out["note"] = "아직 색인이 한 번도 완료되지 않았습니다. index_status 로 상태를 확인하세요."
+    return out
+
+
+def parse_pages(spec: str) -> tuple[int, int]:
+    spec = (spec or "1").strip()
+    if "-" in spec:
+        a, b = spec.split("-", 1)
+        first, last = int(a), int(b)
+    else:
+        first = last = int(spec)
+    if first < 1 or last < first:
+        raise ValueError("pages 는 '3' 또는 '2-5' 형식이어야 합니다.")
+    return first, min(last, first + MAX_READ_PAGES - 1)
+
+
+def read_pdf(file_id: str, pages: str = "1-3") -> str:
+    s = _store()
+    f = s.file(file_id)
+    if f is None:
+        return f"file_id {file_id} 를 색인에서 찾지 못했습니다."
+    first, last = parse_pages(pages)
+    rows = s.read(file_id, first, last)
+    page = s.page(f["page_id"])
+    head = (f"# {f['name']} (전체 {f['page_count'] or '?'}쪽, 상태 {f['status']})\n"
+            f"Notion 페이지: {page['title'] if page else ''} {page['url'] if page else ''}\n")
+    if not rows:
+        return head + f"\n{first}-{last}쪽에 추출된 텍스트가 없습니다."
+    body = "\n\n".join(f"--- {r['page_no']}쪽 ---\n{r['text']}" for r in rows)
+    more = "" if last >= (f["page_count"] or 0) else f"\n\n(다음 쪽: pages='{last + 1}-{last + 3}')"
+    return head + "\n" + body + more
+
+
+def index_status() -> dict:
+    return _store().status()
+
+
+def start_reindex(full: bool = False) -> str:
+    """색인을 백그라운드 프로세스로 시작하고 바로 반환한다(잠금으로 중복 실행 방지)."""
+    cmd = [sys.executable, "-m", "notion_pdf_mcp.cli", "index"] + (["--full"] if full else ["--incremental"])
+    with open(log_path().with_name("reindex.out.log"), "a") as out:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+    return "색인을 백그라운드에서 시작했습니다. 진행 상황은 index_status 로 확인하세요(이미 실행 중이면 이번 요청은 무시됩니다)."
