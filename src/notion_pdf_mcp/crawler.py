@@ -298,7 +298,6 @@ class Indexer:
                 watermark = _parse_ts(last_ok) - WATERMARK_MARGIN
         self.s.set_meta("last_run_start", start_iso)
         self.s.set_meta("last_run_mode", st.mode)
-        self.s.set_meta("running", "1")
         self.progress(f"{st.mode} 색인 시작")
         try:
             for page in self.n.search_pages(newest_first=True):
@@ -338,11 +337,21 @@ class Indexer:
         finally:
             st.api_calls = self.n.calls
             st.seconds = round(time.time() - started, 1)
-            self.s.set_meta("running", None)
             self.s.set_meta("last_run_end", now_iso())
             self.s.set_meta("last_run_stats", str({k: v for k, v in st.__dict__.items() if k != "errors"}))
         self.progress(f"{st.mode} 색인 완료: {st.__dict__}")
         return st
+
+
+def is_running() -> bool:
+    """색인 프로세스가 잠금을 쥐고 있는지 확인한다(프로세스가 강제 종료되어도 정확하다)."""
+    with open(data_dir() / "index.lock", "a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return False
 
 
 class RunLock:

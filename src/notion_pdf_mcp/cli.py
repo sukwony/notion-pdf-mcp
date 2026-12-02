@@ -81,14 +81,25 @@ def cmd_read(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    from .store import Store
+    from .service import index_status
 
-    print(json.dumps(Store(db_path()).status(), ensure_ascii=False, indent=2))
+    print(json.dumps(index_status(), ensure_ascii=False, indent=2))
     return 0
 
 
 def plist_path() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+
+def _bootout(uid: int) -> None:
+    """기존 작업을 내리고 실제로 사라질 때까지 기다린다(bootout 은 비동기라 바로 bootstrap 하면 실패한다)."""
+    import time
+
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], capture_output=True)
+    for _ in range(30):
+        if subprocess.run(["launchctl", "print", f"gui/{uid}/{LABEL}"], capture_output=True).returncode != 0:
+            return
+        time.sleep(0.5)
 
 
 def cmd_schedule(args: argparse.Namespace) -> int:
@@ -102,18 +113,21 @@ def cmd_schedule(args: argparse.Namespace) -> int:
             "ProgramArguments": [sys.executable, "-m", "notion_pdf_mcp.cli", "index"],
             "StartInterval": settings.incremental_hours * 3600,
             "RunAtLoad": True,
+            # 실패(네트워크 끊김 등)로 끝나면 10분 뒤 다시 실행한다. 정상 종료면 다음 주기를 기다린다.
+            "KeepAlive": {"SuccessfulExit": False},
+            "ThrottleInterval": 600,
             "ProcessType": "Background",
             "LowPriorityIO": True,
             "StandardOutPath": str(log_path().with_name("launchd.out.log")),
             "StandardErrorPath": str(log_path().with_name("launchd.err.log")),
         }
         p.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], capture_output=True)
+        _bootout(uid)
         p.write_bytes(plistlib.dumps(plist))
         subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(p)], check=True)
         print(f"등록했습니다: {p} ({settings.incremental_hours}시간마다, 전체 색인은 {settings.full_days}일마다 자동)")
     elif args.action == "uninstall":
-        subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], capture_output=True)
+        _bootout(uid)
         p.unlink(missing_ok=True)
         print("해제했습니다.")
     elif args.action == "run":

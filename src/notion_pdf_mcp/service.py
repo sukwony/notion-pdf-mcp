@@ -56,7 +56,11 @@ def read_pdf(file_id: str, pages: str = "1-3") -> str:
 
 
 def index_status() -> dict:
-    return _store().status()
+    from .crawler import is_running
+
+    st = _store().status()
+    st["running"] = is_running()
+    return st
 
 
 def start_reindex(full: bool = False) -> str:

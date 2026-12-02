@@ -11,6 +11,7 @@ import httpx
 API = "https://api.notion.com/v1"
 NOTION_VERSION = "2025-09-03"
 MIN_INTERVAL = 0.34  # 평균 초당 3회 제한
+MAX_ATTEMPTS = 12
 
 
 class NotionError(RuntimeError):
@@ -34,7 +35,8 @@ class Notion:
         self.calls = 0
 
     def request(self, method: str, path: str, **kw: Any) -> dict:
-        for attempt in range(6):
+        # 잠자기·네트워크 전환 중에도 긴 색인이 중단되지 않도록 넉넉히 재시도한다(최대 약 10분).
+        for attempt in range(MAX_ATTEMPTS):
             wait = self._last + MIN_INTERVAL - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
@@ -43,12 +45,12 @@ class Notion:
             try:
                 r = self._c.request(method, path, **kw)
             except httpx.TransportError:
-                if attempt == 5:
+                if attempt == MAX_ATTEMPTS - 1:
                     raise
-                time.sleep(2**attempt)
+                time.sleep(min(2**attempt, 120))
                 continue
             if r.status_code == 429 or r.status_code >= 500:
-                time.sleep(float(r.headers.get("Retry-After", 2**attempt)))
+                time.sleep(float(r.headers.get("Retry-After", min(2**attempt, 120))))
                 continue
             if r.status_code >= 400:
                 try:

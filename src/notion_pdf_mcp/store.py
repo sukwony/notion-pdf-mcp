@@ -261,7 +261,7 @@ class Store:
             "SELECT f.file_id, f.name, f.status, f.error, p.title AS page_title, p.url AS page_url "
             "FROM files f LEFT JOIN pages p ON p.id=f.page_id WHERE f.status NOT IN ('ok','excluded') "
             "ORDER BY f.indexed_at DESC LIMIT 50")]
-        meta = {r[0]: r[1] for r in q("SELECT key, value FROM meta")}
+        meta = {r[0]: r[1] for r in q("SELECT key, value FROM meta WHERE key != 'running'")}
         return {
             "pages_known": q("SELECT count(*) FROM pages")[0][0],
             "pdf_files": by_status,
