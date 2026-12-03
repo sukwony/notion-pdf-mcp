@@ -15,10 +15,14 @@ SECURITY = "/usr/bin/security"
 MISSING_TOKEN_MSG = "저장된 Notion 토큰이 없습니다. `notion-pdf auth` 로 등록하세요."
 
 
+class CredentialError(RuntimeError):
+    """토큰이 없거나 저장소를 쓸 수 없다. 다시 실행해도 해결되지 않으므로 재시도하지 않는다."""
+
+
 def _validate(token: str) -> str:
     token = token.strip()
     if not token or any(c in token for c in ' "\\\n'):
-        raise ValueError("토큰 형식이 올바르지 않습니다.")
+        raise CredentialError("토큰 형식이 올바르지 않습니다.")
     return token
 
 
@@ -27,7 +31,7 @@ def _mac_store(token: str) -> None:
     cmd = f'add-generic-password -U -s {CREDENTIAL_SERVICE} -a {CREDENTIAL_ACCOUNT} -w "{token}"\n'
     r = subprocess.run([SECURITY, "-i"], input=cmd, text=True, capture_output=True)
     if r.returncode != 0:
-        raise RuntimeError(f"키체인 저장 실패: {r.stderr.strip()}")
+        raise CredentialError(f"키체인 저장 실패: {r.stderr.strip()}")
 
 
 def _mac_load() -> str | None:
@@ -43,13 +47,20 @@ def _mac_load() -> str | None:
 def _win_store(token: str) -> None:
     import keyring
 
-    keyring.set_password(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT, token)
+    # WinVault 백엔드는 CredWrite 실패(pywintypes.error)를 KeyringError 로 바꾸지 않으므로 모든 예외를 받는다.
+    try:
+        keyring.set_password(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT, token)
+    except Exception as e:
+        raise CredentialError(f"자격 증명 관리자 저장 실패: {e}") from e
 
 
 def _win_load() -> str | None:
     import keyring
 
-    return keyring.get_password(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
+    try:
+        return keyring.get_password(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
+    except Exception as e:
+        raise CredentialError(f"자격 증명 관리자 조회 실패: {e}") from e
 
 
 if sys.platform == "win32":
@@ -65,5 +76,5 @@ def store_token(token: str) -> None:
 def load_token() -> str:
     token = (_load() or "").strip()
     if not token:
-        raise RuntimeError(MISSING_TOKEN_MSG)
+        raise CredentialError(MISSING_TOKEN_MSG)
     return token

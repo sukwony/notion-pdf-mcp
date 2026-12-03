@@ -16,8 +16,8 @@ macOS와 Windows를 지원합니다. 저장소가 비공개이므로 GitHub 저�
 ### 1. uv·git 설치
 
 ```sh
-brew install uv                                  # macOS (git 은 Xcode Command Line Tools 에 포함)
-winget install astral-sh.uv; winget install Git.Git   # Windows PowerShell, 설치 후 터미널을 다시 엽니다
+brew install uv gh && gh auth login && gh auth setup-git   # macOS (git 은 Xcode Command Line Tools 에 포함)
+winget install astral-sh.uv; winget install Git.Git        # Windows PowerShell, 설치 후 터미널을 다시 엽니다
 ```
 
 ### 2. 도구 설치
@@ -26,7 +26,7 @@ winget install astral-sh.uv; winget install Git.Git   # Windows PowerShell, 설�
 uv tool install git+https://github.com/sukwony/notion-pdf-mcp
 ```
 
-`notion-pdf`, `notion-pdf-mcp` 명령이 PATH에 등록됩니다. uv가 PATH에 없다고 경고하면 `uv tool update-shell`을 실행하고 터미널을 다시 엽니다. 파이썬이 없으면 uv가 자동으로 내려받습니다. 업데이트는 `uv tool upgrade notion-pdf-mcp`로 진행합니다.
+`notion-pdf`, `notion-pdf-mcp` 명령이 PATH에 등록됩니다. uv가 PATH에 없다고 경고하면 `uv tool update-shell`을 실행하고 터미널을 다시 엽니다. 파이썬이 없으면 uv가 자동으로 내려받습니다. 업데이트는 `uv tool upgrade notion-pdf-mcp`로 진행합니다. Windows에서는 실행 중인 프로그램 파일을 바꿀 수 없으므로, 업데이트 전에 `notion-pdf schedule uninstall`로 예약 작업을 해제하고 Claude 앱을 종료합니다. Claude에서 `reindex`로 시작한 색인은 앱을 종료해도 계속 실행되므로 `notion-pdf status`의 `running`이 `false`가 될 때까지 기다리거나 작업 관리자에서 `python.exe`를 종료합니다. 업데이트가 끝나면 `notion-pdf schedule install`을 다시 실행합니다.
 
 ### 3. Notion 토큰 등록
 
@@ -90,7 +90,7 @@ Windows 경로는 JSON에서 역슬래시를 두 번 씁니다(예: `"C:\\Users\
   - 전체: 모든 페이지 목록을 받고, 목록에 없는 페이지(삭제·권한 상실)의 첨부 파일을 색인에서 지웁니다.
   - 두 방식 모두 마지막 스캔 이후 수정되지 않은 페이지는 블록을 다시 읽지 않고, 이미 색인한 파일은 다시 내려받지 않습니다.
 - 첨부 파일을 찾는 방식이 바뀐 버전으로 업데이트하면(예: Office 파일 지원), 다음 실행은 전체 색인이 되고 이전 버전으로 스캔한 페이지를 수정 여부와 관계없이 다시 스캔합니다. 이미 색인한 PDF는 다시 내려받지 않습니다.
-- 첫 전체 색인은 모든 페이지의 블록을 읽어야 하므로(Notion API 초당 약 3회 제한) 워크스페이스 규모에 따라 수 시간이 걸릴 수 있습니다.
+- 첫 전체 색인은 모든 페이지의 블록을 읽어야 하므로(Notion API 초당 약 3회 제한) 페이지가 수십만 개이면 며칠이 걸립니다.
 
 ## CLI
 

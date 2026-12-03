@@ -15,6 +15,11 @@ CREDENTIAL_SERVICE = APP
 CREDENTIAL_ACCOUNT = "notion-pat"
 # 색인이 실패하면 이 시간 뒤 다시 실행한다(launchd ThrottleInterval, Windows index --retry).
 RETRY_MINUTES = 10
+SUPPORTED_PLATFORMS = ("darwin", "win32")
+
+
+class ConfigError(ValueError):
+    """config.toml 이 잘못되었다. 고칠 때까지 다시 실행해도 같은 오류가 나므로 재시도하지 않는다."""
 
 
 def _default_data_dir() -> Path:
@@ -60,10 +65,16 @@ def load_settings() -> Settings:
     p = data_dir() / "config.toml"
     if not p.exists():
         return Settings()
-    raw = tomllib.loads(p.read_text(encoding="utf-8"))
-    s = Settings()
-    s.exclude_page_ids = {normalize_id(x) for x in raw.get("exclude_page_ids", [])}
-    for k in ("max_pdf_mb", "incremental_hours", "full_days"):
-        if k in raw:
-            setattr(s, k, int(raw[k]))
+    try:
+        raw = tomllib.loads(p.read_text(encoding="utf-8"))
+        s = Settings()
+        s.exclude_page_ids = {normalize_id(x) for x in raw.get("exclude_page_ids", [])}
+        for k in ("max_pdf_mb", "incremental_hours", "full_days"):
+            if k in raw:
+                v = raw[k]
+                if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+                    raise ValueError(f"{k} 는 1 이상의 정수여야 합니다: {v!r}")
+                setattr(s, k, v)
+    except (ValueError, TypeError) as e:  # tomllib.TOMLDecodeError 는 ValueError 의 하위 클래스
+        raise ConfigError(f"{p} 설정 오류: {e}") from e
     return s

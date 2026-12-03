@@ -3,7 +3,9 @@
 두 OS 모두 같은 동작을 목표로 한다.
 - incremental_hours 마다 `notion-pdf index` 실행(잠자기 중 놓친 실행은 깨어난 뒤 실행)
 - 등록 직후 1회 실행
-- 실패하면 10분 뒤 다시 실행
+- 실패하면 다시 실행(Windows: 실패 10분 뒤, macOS: 직전 시작으로부터 10분이 지난 뒤)
+  토큰 없음·만료, 설정 오류는 Windows 에서는 다시 실행하지 않는다. macOS 는 launchd 가 종료 코드만 보므로
+  다음 주기와 관계없이 10분마다 다시 실행하고 같은 오류를 index.log 에 남긴다.
 - 이미 실행 중이면 새 실행은 무시
 """
 
@@ -90,10 +92,14 @@ def _mac_install(settings: Settings) -> str:
 # --- Windows: 작업 스케줄러 ---------------------------------------------------
 
 
+class ScheduleError(RuntimeError):
+    """주기 실행 등록·실행 요청 실패(예: 등록 전에 run)."""
+
+
 def _schtasks(*args: str, check: bool = True) -> None:
     r = subprocess.run(["schtasks", *args], capture_output=True, text=True, errors="replace")
     if check and r.returncode != 0:
-        raise RuntimeError(f"schtasks {args[0]} 실패: {(r.stderr or r.stdout).strip()}")
+        raise ScheduleError(f"schtasks {args[0]} 실패: {(r.stderr or r.stdout).strip()}")
 
 
 def _win_end() -> None:
@@ -168,6 +174,9 @@ def _win_install(settings: Settings) -> str:
     p = data_dir() / "task.xml"
     p.write_text(xml, encoding="utf-16")
     _win_end()  # 이전 설정(다른 파이썬 경로 등)으로 실행 중인 작업을 먼저 끝낸다.
-    _schtasks("/create", "/tn", TASK_NAME, "/xml", str(p), "/f")
+    try:
+        _schtasks("/create", "/tn", TASK_NAME, "/xml", str(p), "/f")
+    finally:
+        p.unlink(missing_ok=True)  # 등록할 때만 필요하다
     _schtasks("/run", "/tn", TASK_NAME)  # 등록 직후 1회 실행
     return f"작업 스케줄러 '{TASK_NAME}'"

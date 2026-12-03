@@ -5,15 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import subprocess
 import sys
 import time
 
-from .config import RETRY_MINUTES, db_path, load_settings, log_path
+from .config import RETRY_MINUTES, SUPPORTED_PLATFORMS, ConfigError, db_path, load_settings, log_path
 
 
 def _setup_logging(verbose: bool) -> None:
     handlers: list[logging.Handler] = [logging.FileHandler(log_path(), encoding="utf-8")]
-    if sys.stderr is not None:
+    # 터미널에서 실행할 때만 화면에도 출력한다. 작업 스케줄러·launchd·reindex 는 stderr 가 파일이라
+    # 같은 로그가 index.log 와 그 파일에 두 번 쌓인다.
+    if sys.stderr is not None and sys.stderr.isatty():
         handlers.append(logging.StreamHandler(sys.stderr))
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", handlers=handlers)
@@ -37,15 +40,28 @@ def cmd_auth(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_permanent(e: Exception) -> bool:
+    """다시 실행해도 같은 결과가 나는 오류(토큰 없음·만료, 설정 오류)."""
+    from .notion import NotionError
+    from .secrets import CredentialError
+
+    return isinstance(e, (CredentialError, ConfigError)) or (isinstance(e, NotionError) and e.status == 401)
+
+
 def cmd_index(args: argparse.Namespace) -> int:
     _setup_logging(args.verbose)
     log = logging.getLogger("notion_pdf_mcp")
     while True:
         try:
             return _index_once(args, log)
-        except Exception:
+        except Exception as e:
+            # 오류는 여기서 기록하고 종료 코드 1로 끝낸다(main 에서 다시 출력하지 않는다).
+            if _is_permanent(e):
+                log.error("색인이 실패했습니다: %s", e)  # 사용자가 고칠 오류라 traceback 은 남기지 않는다
+                return 1
             if not args.retry:
-                raise
+                log.exception("색인이 실패했습니다.")
+                return 1
             log.exception("색인이 실패했습니다. %d분 뒤 다시 실행합니다.", RETRY_MINUTES)
             time.sleep(RETRY_MINUTES * 60)
 
@@ -166,7 +182,19 @@ def _ensure_streams() -> None:
 def main(argv: list[str] | None = None) -> int:
     _ensure_streams()
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    if sys.platform not in SUPPORTED_PLATFORMS:
+        print(f"지원하지 않는 OS 입니다({sys.platform}). macOS 와 Windows 만 지원합니다.", file=sys.stderr)
+        return 1
+    from .notion import NotionError
+    from .schedule import ScheduleError
+    from .secrets import CredentialError
+
+    try:
+        return args.func(args)
+    except (CredentialError, ConfigError, NotionError, ScheduleError, subprocess.CalledProcessError) as e:
+        # 사용자가 고칠 수 있는 오류는 traceback 없이 메시지만 보여 준다.
+        print(f"오류: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

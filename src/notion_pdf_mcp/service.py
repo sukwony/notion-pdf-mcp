@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -84,10 +85,14 @@ def start_reindex(full: bool = False) -> str:
         if sys.platform != "win32":
             subprocess.Popen(cmd, start_new_session=True, **kw)
         else:
-            # MCP 클라이언트가 종료되어도 색인이 계속되도록 콘솔 없이 분리해서 실행한다.
+            # MCP 클라이언트가 종료되어도 색인이 계속되도록 창 없는 콘솔로 실행한다.
+            # DETACHED_PROCESS 를 쓰면 가상환경의 python.exe(실제 파이썬을 하위 프로세스로 띄우는 런처)에
+            # 콘솔이 없어 하위 프로세스가 새 콘솔 창을 띄우므로 CREATE_NO_WINDOW 를 쓴다.
             # 클라이언트가 Job Object 로 하위 프로세스를 묶으면 함께 종료되므로 Job 에서도 분리한다.
             # Job 이 분리를 허용하지 않으면 생성이 실패하므로 그때는 분리 없이 실행한다.
-            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            # 로그 파일은 UTF-8 이므로 하위 프로세스 출력도 로캘 코드 페이지 대신 UTF-8 로 쓴다.
+            kw["env"] = {**os.environ, "PYTHONUTF8": "1"}
+            flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
             try:
                 subprocess.Popen(cmd, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **kw)
             except OSError:
