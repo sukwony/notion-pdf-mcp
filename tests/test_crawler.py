@@ -97,9 +97,9 @@ def test_file_id_from_url():
 def test_full_index_finds_nested_and_property_pdfs(tmp_path):
     n, store, idx, downloads = setup(tmp_path)
     st = idx.run(full=True)
-    assert st.pdfs_indexed == 2 and len(downloads) == 2
+    assert st.files_indexed == 2 and len(downloads) == 2
     hits = store.search("계약서 본문")
-    assert hits and hits[0].file_name == "중첩.pdf" and hits[0].pdf_page == 1
+    assert hits and hits[0].file_name == "중첩.pdf" and hits[0].section == 1 and hits[0].section_label == "1쪽"
     assert store.search("견적서")[0].notion_page_title == "페이지 p2"
 
 
@@ -155,7 +155,7 @@ def test_scanned_pdf_marked_no_text(tmp_path):
     doc = pymupdf.open(); doc.new_page(); blank = doc.tobytes()
     idx.http = make_http({FID1: blank, FID2: blank}, [])
     idx.run(full=True)
-    assert store.status()["pdf_files"] == {"no_text": 2}
+    assert store.status()["files"] == {"pdf": {"no_text": 2}}
 
 
 def test_excluded_subtree(tmp_path):
@@ -163,3 +163,132 @@ def test_excluded_subtree(tmp_path):
     idx.cfg.exclude_page_ids = {"p1"}
     idx.run(full=True)
     assert store.search("계약서") == [] and len(downloads) == 1
+
+
+# ---- Office 파일·모든 첨부 파일 기록·스캔 버전 ----
+from conftest import make_docx, make_pptx, make_xlsx  # noqa: E402
+from notion_pdf_mcp.crawler import SCAN_VERSION  # noqa: E402
+
+FID3 = "33333333-3333-3333-3333-333333333333"
+FID4 = "44444444-4444-4444-4444-444444444444"
+FID5 = "55555555-5555-5555-5555-555555555555"
+FID6 = "66666666-6666-6666-6666-666666666666"
+
+
+def make_range_http(files, counter):
+    def handler(req):
+        counter.append((req.url.path, req.headers.get("range")))
+        for fid, data in files.items():
+            if fid in req.url.path:
+                h = req.headers.get("range")
+                if not data:
+                    return httpx.Response(416)
+                if not h:
+                    return httpx.Response(200, content=data)
+                a, b = h.split("=", 1)[1].split("-")
+                start, end = (len(data) - int(b), len(data) - 1) if a == "" else (int(a), min(int(b), len(data) - 1))
+                start = max(start, 0)
+                return httpx.Response(206, content=data[start:end + 1],
+                                      headers={"Content-Range": f"bytes {start}-{end}/{len(data)}"})
+        return httpx.Response(404)
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def office_setup(tmp_path):
+    n = FakeNotion()
+    n.pages = [page("p1", "2026-01-02T00:00:00.000Z", props={
+        # 표시 이름에 확장자가 없어도 URL 의 파일 이름으로 형식을 판별한다.
+        "첨부": {"type": "files", "files": [
+            {"name": "회사소개서", "type": "file", "file": {"url": s3(FID4, "intro.pptx")}}]}})]
+    n.children = {"p1": [file_block("b1", FID3, "기술설명서.docx"),
+                         file_block("b2", FID5, "공문.hwp"),
+                         file_block("b3", FID6, "예산.xlsx")]}
+    files = {FID3: make_docx(["위에 작성한 솔루션의 효과와 종래발명 대비 우수성 기재"]),
+             FID4: make_pptx(["배터리 소비 전력 감소를 통한 배터리 효율성 증가"]),
+             FID5: b"HWP binary",
+             FID6: make_xlsx([("원가", [["일반관리 운영 예비비", 1000, "매출액의 약 3퍼센트"]])])}
+    log = []
+    store = Store(tmp_path / "i.db")
+    idx = Indexer(n, store, Settings(), http=make_range_http(files, log))
+    return n, store, idx, log
+
+
+def test_office_files_indexed_and_unsupported_recorded(tmp_path):
+    n, store, idx, log = office_setup(tmp_path)
+    st = idx.run(full=True)
+    assert st.files_seen == 4 and st.files_indexed == 3
+    hit = store.search("종래발명 대비 우수성")[0]
+    assert (hit.file_name, hit.kind, hit.section_label) == ("기술설명서.docx", "docx", "구간 1")
+    hit = store.search("배터리 소비 전력")[0]
+    assert (hit.kind, hit.section_label, hit.file_name) == ("pptx", "슬라이드 1", "회사소개서")
+    hit = store.search("예비비")[0]
+    assert hit.section_label == "시트 원가" and "1000" not in hit.snippet
+    assert not any(FID5 in path for path, _ in log)  # hwp 는 내려받지 않는다
+    assert all(r is not None for path, r in log)  # Office 는 모두 Range 요청
+    status = store.status()
+    assert status["files"] == {"docx": {"ok": 1}, "pptx": {"ok": 1}, "xlsx": {"ok": 1}}
+    assert status["unsupported_files"] == 1 and status["unsupported_top_extensions"] == {"hwp": 1}
+    assert all(p["status"] != "unsupported" for p in status["problem_files"])
+
+
+def test_invalid_office_file(tmp_path):
+    n, store, idx, _ = office_setup(tmp_path)
+    idx.http = make_range_http({FID3: b"\xd0\xcf\x11\xe0 DRM", FID4: b"", FID6: b"x"}, [])
+    idx.run(full=True)
+    assert store.file(FID3)["status"] == "invalid"
+
+
+def test_unsupported_row_processed_once_format_becomes_supported(tmp_path, monkeypatch):
+    n, store, idx, _ = office_setup(tmp_path)
+    idx.run(full=True)
+    assert store.file(FID5)["status"] == "unsupported"
+    # 같은 파일이 이후 버전에서 색인 대상 형식이 되면 다시 처리한다.
+    from notion_pdf_mcp import crawler
+    real = crawler.kind_of
+    monkeypatch.setattr(crawler, "kind_of", lambda *names: "docx" if names[0].endswith(".hwp") else real(*names))
+    n.pages[0]["last_edited_time"] = "2026-01-03T00:00:00.000Z"
+    idx.run(full=True)
+    assert store.file(FID5)["status"] == "invalid"  # 처리를 시도했다(합성 데이터라 ZIP 아님)
+
+
+def test_old_scan_version_pages_rescanned_without_edit(tmp_path):
+    n, store, idx, log = office_setup(tmp_path)
+    idx.run(full=True)
+    assert store.page("p1")["scan_version"] == SCAN_VERSION
+    # 이전 버전 크롤러가 스캔한 상태를 흉내 낸다: 버전 0, Office 파일 기록 없음.
+    store.db.execute("UPDATE pages SET scan_version=0")
+    store.db.execute("DELETE FROM files")
+    store.set_meta("full_scan_version", None)
+    store.set_meta("last_ok_start", "2026-06-01T00:00:00Z")
+    st = idx.run()  # 모드 지정 없음: 이 버전으로 전체 색인을 마친 적이 없으므로 전체 색인
+    assert st.mode == "full" and st.pages_scanned == 1
+    assert store.search("종래발명")
+    st = idx.run()
+    assert st.mode == "incremental"
+
+
+def test_migrates_previous_schema(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    db = sqlite3.connect(path)
+    db.executescript("""
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE pages (id TEXT PRIMARY KEY, title TEXT, url TEXT, parent_type TEXT, parent_id TEXT,
+        last_edited TEXT, scanned_edited TEXT, seen_run INTEGER);
+    CREATE TABLE containers (id TEXT PRIMARY KEY, kind TEXT, title TEXT, parent_type TEXT, parent_id TEXT);
+    CREATE TABLE files (file_id TEXT PRIMARY KEY, page_id TEXT NOT NULL, block_id TEXT, property TEXT, name TEXT,
+        size INTEGER, page_count INTEGER, status TEXT, error TEXT, indexed_at TEXT, seen_run INTEGER);
+    CREATE TABLE chunks (id INTEGER PRIMARY KEY, file_id TEXT NOT NULL, page_no INTEGER NOT NULL,
+        text TEXT NOT NULL, compact TEXT NOT NULL);
+    INSERT INTO pages VALUES ('p1','t','u','workspace',NULL,'2026-01-01','2026-01-01',1);
+    INSERT INTO files VALUES ('f1','p1','b1',NULL,'a.pdf',1,1,'ok',NULL,'x',1);
+    INSERT INTO files VALUES ('f2','p1','b2',NULL,'b.pdf',1,NULL,'not_pdf','PDF 아님','x',1);
+    INSERT INTO chunks(file_id,page_no,text,compact) VALUES ('f1',1,'이전 버전 본문','이전버전본문');
+    """)
+    db.commit()
+    db.close()
+    s = Store(path)
+    assert s.page("p1")["scan_version"] == 0
+    assert s.file("f1")["kind"] == "pdf" and s.file("f2")["status"] == "invalid"
+    assert s.search("이전 버전")[0].section_label == "1쪽"
+    Store(path)  # 두 번 열어도 문제없다

@@ -7,16 +7,16 @@ import sys
 from dataclasses import asdict
 
 from .config import db_path, log_path
-from .store import Store
+from .store import Store, section_label
 
-MAX_READ_PAGES = 10
+MAX_READ_SECTIONS = 10
 
 
 def _store() -> Store:
     return Store(db_path())
 
 
-def search_pdfs(query: str, limit: int = 10) -> dict:
+def search_files(query: str, limit: int = 10) -> dict:
     limit = max(1, min(int(limit), 50))
     s = _store()
     hits = [asdict(h) for h in s.search(query, limit=limit)]
@@ -26,7 +26,7 @@ def search_pdfs(query: str, limit: int = 10) -> dict:
     return out
 
 
-def parse_pages(spec: str) -> tuple[int, int]:
+def parse_sections(spec: str) -> tuple[int, int]:
     spec = (spec or "1").strip()
     if "-" in spec:
         a, b = spec.split("-", 1)
@@ -34,24 +34,25 @@ def parse_pages(spec: str) -> tuple[int, int]:
     else:
         first = last = int(spec)
     if first < 1 or last < first:
-        raise ValueError("pages 는 '3' 또는 '2-5' 형식이어야 합니다.")
-    return first, min(last, first + MAX_READ_PAGES - 1)
+        raise ValueError("sections 는 '3' 또는 '2-5' 형식이어야 합니다.")
+    return first, min(last, first + MAX_READ_SECTIONS - 1)
 
 
-def read_pdf(file_id: str, pages: str = "1-3") -> str:
+def read_file(file_id: str, sections: str = "1-3") -> str:
     s = _store()
     f = s.file(file_id)
     if f is None:
         return f"file_id {file_id} 를 색인에서 찾지 못했습니다."
-    first, last = parse_pages(pages)
+    first, last = parse_sections(sections)
     rows = s.read(file_id, first, last)
     page = s.page(f["page_id"])
-    head = (f"# {f['name']} (전체 {f['page_count'] or '?'}쪽, 상태 {f['status']})\n"
+    head = (f"# {f['name']} ({f['kind'] or 'pdf'}, 전체 {f['page_count'] or '?'}개 구간, 상태 {f['status']})\n"
             f"Notion 페이지: {page['title'] if page else ''} {page['url'] if page else ''}\n")
     if not rows:
-        return head + f"\n{first}-{last}쪽에 추출된 텍스트가 없습니다."
-    body = "\n\n".join(f"--- {r['page_no']}쪽 ---\n{r['text']}" for r in rows)
-    more = "" if last >= (f["page_count"] or 0) else f"\n\n(다음 쪽: pages='{last + 1}-{last + 3}')"
+        return head + f"\n구간 {first}-{last} 에 추출된 텍스트가 없습니다."
+    body = "\n\n".join(f"--- [{r['page_no']}] {section_label(r['page_no'], r['label'])} ---\n{r['text']}"
+                         for r in rows)
+    more = "" if last >= (f["page_count"] or 0) else f"\n\n(다음 구간: sections='{last + 1}-{last + 3}')"
     return head + "\n" + body + more
 
 

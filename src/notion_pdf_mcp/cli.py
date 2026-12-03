@@ -81,9 +81,9 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 
 def cmd_read(args: argparse.Namespace) -> int:
-    from .service import read_pdf
+    from .service import read_file
 
-    print(read_pdf(args.file_id, args.pages))
+    print(read_file(args.file_id, args.sections))
     return 0
 
 
@@ -111,7 +111,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="notion-pdf", description="Notion PDF 본문 색인·검색")
+    p = argparse.ArgumentParser(prog="notion-pdf", description="Notion 첨부 파일(PDF·docx·pptx·xlsx) 본문 색인·검색")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     a = sub.add_parser("auth", help="Notion PAT 를 키체인(Windows: 자격 증명 관리자)에 저장 (stdin 또는 프롬프트로 입력)")
@@ -132,9 +132,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-n", "--limit", type=int, default=10)
     s.set_defaults(func=cmd_search)
 
-    r = sub.add_parser("read", help="PDF 특정 쪽 텍스트 출력")
+    r = sub.add_parser("read", help="파일의 특정 구간 텍스트 출력")
     r.add_argument("file_id")
-    r.add_argument("pages", nargs="?", default="1-3")
+    r.add_argument("sections", nargs="?", default="1-3")
     r.set_defaults(func=cmd_read)
 
     st = sub.add_parser("status", help="색인 상태")

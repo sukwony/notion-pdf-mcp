@@ -1,5 +1,7 @@
 """SQLite 색인 저장소와 검색.
 
+색인 대상 파일은 구간(PDF 쪽, pptx 슬라이드, xlsx 시트·행 범위, docx 일정 길이 부분) 단위로 저장한다.
+
 공백 처리: PDF 추출기마다 한국어 띄어쓰기를 다르게 복원한다(공백 누락·과도한 줄바꿈).
 그래서 검색은 공백을 모두 제거한 `compact` 열을 기준으로 하고, 검색어도 단어별로 공백을 제거해 AND 로 비교한다.
 FTS5 trigram 은 3글자 미만 단어를 찾지 못하므로, 그런 단어는 LIKE 조건으로 처리한다.
@@ -24,7 +26,8 @@ CREATE TABLE IF NOT EXISTS pages (
     parent_id TEXT,
     last_edited TEXT,
     scanned_edited TEXT,      -- 블록을 마지막으로 스캔했을 때의 last_edited
-    seen_run INTEGER
+    seen_run INTEGER,
+    scan_version INTEGER NOT NULL DEFAULT 0  -- 스캔한 크롤러 버전(crawler.SCAN_VERSION 보다 낮으면 다시 스캔)
 );
 
 -- 페이지가 아닌 상위 항목(블록·데이터베이스) 정보. 경로 표시와 제외 목록 확인에 사용한다.
@@ -42,9 +45,10 @@ CREATE TABLE IF NOT EXISTS files (
     block_id TEXT,             -- 블록 첨부면 블록 id, 속성 첨부면 NULL
     property TEXT,             -- 속성 첨부면 속성 이름
     name TEXT,
+    kind TEXT,                 -- pdf | docx | pptx | xlsx, 색인 대상이 아니면 NULL
     size INTEGER,
-    page_count INTEGER,
-    status TEXT,               -- ok | no_text | too_large | not_pdf | error | excluded
+    page_count INTEGER,        -- 구간 수
+    status TEXT,               -- ok | no_text | too_large | invalid | unsupported | error | excluded
     error TEXT,
     indexed_at TEXT,
     seen_run INTEGER
@@ -54,7 +58,8 @@ CREATE INDEX IF NOT EXISTS files_page ON files(page_id);
 CREATE TABLE IF NOT EXISTS chunks (
     id INTEGER PRIMARY KEY,
     file_id TEXT NOT NULL,
-    page_no INTEGER NOT NULL,
+    page_no INTEGER NOT NULL,  -- 구간 번호(1부터)
+    label TEXT,                -- 구간 표시 이름(예: "슬라이드 3"). PDF 는 NULL 이고 "N쪽"으로 표시한다
     text TEXT NOT NULL,
     compact TEXT NOT NULL
 );
@@ -72,6 +77,14 @@ END;
 """
 
 _WS = re.compile(r"\s+")
+_LINE_WS = re.compile(r"[^\S\t\n]+")  # 탭·줄바꿈을 뺀 공백
+
+# 이전 버전 DB 에 없는 열. SCHEMA 의 CREATE TABLE IF NOT EXISTS 는 기존 표에 열을 추가하지 않는다.
+_ADDED_COLUMNS = [
+    ("pages", "scan_version", "INTEGER NOT NULL DEFAULT 0"),
+    ("files", "kind", "TEXT"),
+    ("chunks", "label", "TEXT"),
+]
 
 
 def compact(s: str) -> str:
@@ -82,6 +95,15 @@ def normalize_text(s: str) -> str:
     return _WS.sub(" ", s).strip()
 
 
+def normalize_lines(s: str) -> str:
+    """Office 텍스트용: 줄(문단·행)과 탭(셀 구분)은 유지하고 나머지 공백만 줄인다."""
+    return "\n".join(x for x in (_LINE_WS.sub(" ", line).strip() for line in s.split("\n")) if x)
+
+
+def section_label(page_no: int, label: str | None) -> str:
+    return label or f"{page_no}쪽"
+
+
 def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -90,8 +112,10 @@ def now_iso() -> str:
 class Hit:
     file_id: str
     file_name: str
-    pdf_page: int
-    pdf_page_count: int
+    kind: str
+    section: int
+    section_label: str
+    section_count: int
     snippet: str
     notion_page_title: str
     notion_url: str
@@ -106,6 +130,18 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA busy_timeout=30000")
         self.db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        for table, col, decl in _ADDED_COLUMNS:
+            cols = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+                if (table, col) == ("files", "kind"):
+                    self.db.execute("UPDATE files SET kind='pdf'")  # 이전 버전은 PDF 만 기록했다
+        # 이전 버전의 not_pdf → invalid. 바꿀 행이 있을 때만 쓴다(MCP 조회마다 쓰기 잠금을 잡지 않도록).
+        if self.db.execute("SELECT 1 FROM files WHERE status='not_pdf' LIMIT 1").fetchone():
+            self.db.execute("UPDATE files SET status='invalid' WHERE status='not_pdf'")
 
     # ---- meta ----
     def get_meta(self, key: str) -> str | None:
@@ -133,8 +169,8 @@ class Store:
     def page(self, pid: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM pages WHERE id=?", (pid,)).fetchone()
 
-    def mark_scanned(self, pid: str, last_edited: str) -> None:
-        self.db.execute("UPDATE pages SET scanned_edited=? WHERE id=?", (last_edited, pid))
+    def mark_scanned(self, pid: str, last_edited: str, version: int) -> None:
+        self.db.execute("UPDATE pages SET scanned_edited=?, scan_version=? WHERE id=?", (last_edited, version, pid))
 
     def container(self, cid: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM containers WHERE id=?", (cid,)).fetchone()
@@ -158,22 +194,24 @@ class Store:
         )
 
     def save_file(self, file_id: str, page_id: str, block_id: str | None, prop: str | None, name: str,
-                  size: int | None, status: str, error: str | None, pages: list[str] | None, run: int) -> None:
+                  kind: str | None, size: int | None, status: str, error: str | None,
+                  sections: list[tuple[str | None, str]] | None, run: int) -> None:
+        """sections: (구간 표시 이름, 텍스트) 목록. PDF 는 표시 이름이 None."""
         with self.db:
             self.db.execute("BEGIN")
             self.db.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
             self.db.execute(
-                """INSERT OR REPLACE INTO files(file_id,page_id,block_id,property,name,size,page_count,
-                   status,error,indexed_at,seen_run) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                (file_id, page_id, block_id, prop, name, size, len(pages) if pages else None,
+                """INSERT OR REPLACE INTO files(file_id,page_id,block_id,property,name,kind,size,page_count,
+                   status,error,indexed_at,seen_run) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (file_id, page_id, block_id, prop, name, kind, size, len(sections) if sections else None,
                  status, error, now_iso(), run),
             )
-            for i, t in enumerate(pages or [], start=1):
-                text = normalize_text(t)
+            for i, (label, t) in enumerate(sections or [], start=1):
+                text = normalize_text(t) if kind == "pdf" else normalize_lines(t)
                 c = compact(text)
                 if c:
-                    self.db.execute("INSERT INTO chunks(file_id,page_no,text,compact) VALUES (?,?,?,?)",
-                                    (file_id, i, text, c))
+                    self.db.execute("INSERT INTO chunks(file_id,page_no,label,text,compact) VALUES (?,?,?,?,?)",
+                                    (file_id, i, label, text, c))
 
     def delete_file(self, file_id: str) -> None:
         with self.db:
@@ -220,7 +258,7 @@ class Store:
             where.append("c.compact LIKE ? ESCAPE '\\'")
             params.append(f"%{esc}%")
         sql = (
-            "SELECT c.file_id, c.page_no, c.text, c.compact, f.name, f.page_count, f.page_id, "
+            "SELECT c.file_id, c.page_no, c.label, c.text, c.compact, f.name, f.kind, f.page_count, f.page_id, "
             "p.title AS ptitle, p.url AS purl, p.last_edited AS pedited "
         )
         if long_terms:
@@ -241,8 +279,9 @@ class Store:
         hits = []
         for r in rows[:limit]:
             hits.append(Hit(
-                file_id=r["file_id"], file_name=r["name"] or "", pdf_page=r["page_no"],
-                pdf_page_count=r["page_count"] or 0, snippet=make_snippet(r["text"], terms),
+                file_id=r["file_id"], file_name=r["name"] or "", kind=r["kind"] or "pdf",
+                section=r["page_no"], section_label=section_label(r["page_no"], r["label"]),
+                section_count=r["page_count"] or 0, snippet=make_snippet(r["text"], terms),
                 notion_page_title=r["ptitle"] or "", notion_url=r["purl"] or "",
                 notion_path=self.path_of(r["page_id"]), page_last_edited=r["pedited"] or "",
             ))
@@ -250,22 +289,35 @@ class Store:
 
     def read(self, file_id: str, first: int, last: int) -> list[sqlite3.Row]:
         return self.db.execute(
-            "SELECT page_no, text FROM chunks WHERE file_id=? AND page_no BETWEEN ? AND ? ORDER BY page_no",
+            "SELECT page_no, label, text FROM chunks WHERE file_id=? AND page_no BETWEEN ? AND ? ORDER BY page_no",
             (file_id, first, last),
         ).fetchall()
 
     def status(self) -> dict:
         q = lambda s: self.db.execute(s).fetchall()  # noqa: E731
-        by_status = {r[0]: r[1] for r in q("SELECT status, count(*) FROM files GROUP BY status")}
+        by_kind: dict[str, dict[str, int]] = {}
+        for kind, status, n in q("SELECT kind, status, count(*) FROM files WHERE kind IS NOT NULL "
+                                 "GROUP BY kind, status"):
+            by_kind.setdefault(kind, {})[status] = n
+        ext_counts: dict[str, int] = {}
+        for (name,) in q("SELECT name FROM files WHERE status='unsupported'"):
+            base = (name or "").strip().lower()
+            ext = base.rsplit(".", 1)[1] if "." in base else "(확장자 없음)"
+            ext = ext if len(ext) <= 10 else "(기타)"
+            ext_counts[ext] = ext_counts.get(ext, 0) + 1
+        top_ext = dict(sorted(ext_counts.items(), key=lambda kv: -kv[1])[:10])
         problems = [dict(r) for r in q(
-            "SELECT f.file_id, f.name, f.status, f.error, p.title AS page_title, p.url AS page_url "
-            "FROM files f LEFT JOIN pages p ON p.id=f.page_id WHERE f.status NOT IN ('ok','excluded') "
+            "SELECT f.file_id, f.name, f.kind, f.status, f.error, p.title AS page_title, p.url AS page_url "
+            "FROM files f LEFT JOIN pages p ON p.id=f.page_id "
+            "WHERE f.status NOT IN ('ok','excluded','unsupported') "
             "ORDER BY f.indexed_at DESC LIMIT 50")]
         meta = {r[0]: r[1] for r in q("SELECT key, value FROM meta WHERE key != 'running'")}
         return {
             "pages_known": q("SELECT count(*) FROM pages")[0][0],
-            "pdf_files": by_status,
-            "pdf_pages_indexed": q("SELECT count(*) FROM chunks")[0][0],
+            "files": by_kind,
+            "sections_indexed": q("SELECT count(*) FROM chunks")[0][0],
+            "unsupported_files": sum(ext_counts.values()),
+            "unsupported_top_extensions": top_ext,
             "runs": meta,
             "problem_files": problems,
         }
@@ -280,11 +332,12 @@ def make_snippet(text: str, terms: list[str], width: int = 90) -> str:
         if m and (first is None or m.start() < first.start()):
             first = m
     if first is None:
-        return text[: width * 2] + ("…" if len(text) > width * 2 else "")
+        return _WS.sub(" ", text[: width * 2]) + ("…" if len(text) > width * 2 else "")
     a = max(0, first.start() - width)
     b = min(len(text), first.end() + width)
     s = text[a:b]
     for p in pats:
         s = p.sub(lambda m: f"**{m.group(0)}**", s)
     s = s.replace("****", "")  # 붙어 있는 강조 구간 합치기
+    s = _WS.sub(" ", s)  # Office 텍스트의 줄바꿈·탭은 발췌문에서 한 줄로 표시한다
     return ("…" if a > 0 else "") + s + ("…" if b < len(text) else "")

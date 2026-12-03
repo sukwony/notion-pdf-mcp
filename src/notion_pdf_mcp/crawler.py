@@ -2,9 +2,11 @@
 
 동작 순서:
 1. search API 로 페이지 목록을 최근 수정 순으로 받는다. 증분 색인은 기준 시각보다 오래된 페이지가 나오면 멈춘다.
-2. 마지막 스캔 이후 수정된 페이지만 블록 트리를 끝까지 읽어 PDF 블록을 찾는다(하위 페이지·DB 는 search 결과로 따로 처리).
-   데이터베이스 행의 파일 속성은 search 결과에 포함된 properties 에서 찾는다.
-3. 처음 보는 파일만 내려받아 텍스트를 추출한다. 파일 id 는 S3 경로의 UUID 라서 같은 파일을 다시 받지 않는다.
+2. 마지막 스캔 이후 수정된 페이지(또는 이전 크롤러 버전으로 스캔한 페이지)만 블록 트리를 끝까지 읽어 첨부 파일을 찾는다
+   (하위 페이지·DB 는 search 결과로 따로 처리). 데이터베이스 행의 파일 속성은 search 결과에 포함된 properties 에서 찾는다.
+3. 처음 보는 색인 대상 파일만 텍스트를 추출한다. PDF 는 전체를 내려받고, Office 파일은 Range 요청으로 텍스트 XML 만 받는다.
+   색인 대상이 아닌 첨부 파일은 내려받지 않고 기록만 한다(docs/adr/0002).
+   파일 id 는 S3 경로의 UUID 라서 같은 파일을 다시 받지 않는다.
 4. 전체 색인이 오류 없이 끝났을 때만, 이번에 보지 못한 페이지·파일을 삭제한다.
 """
 
@@ -22,13 +24,22 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 from .config import Settings, data_dir, normalize_id
-from .extract import NotPdf, extract_pages, has_text_layer
+from .extract import InvalidFile, TooLarge, extract_pages, has_text_layer, kind_of
 from .notion import Notion, NotionError
+from .office import extract_office
+from .office import has_text as office_has_text
+from .remote import RangeFile
 from .store import Store, now_iso
 
 log = logging.getLogger("notion_pdf_mcp")
 
 WATERMARK_MARGIN = timedelta(hours=1)
+# 첨부 파일을 찾는 방식이 바뀌면 올린다. 저장된 버전이 낮은 페이지는 수정되지 않았어도 다시 스캔하고,
+# 이 버전으로 전체 색인을 마칠 때까지는 증분 대신 전체 색인을 실행한다.
+# 1: 모든 첨부 파일 기록, Office 파일 색인
+SCAN_VERSION = 1
+# 이 상태의 파일은 다시 처리하지 않는다(unsupported 는 형식이 색인 대상이 되면 다시 처리).
+DONE_STATUSES = ("ok", "no_text", "too_large", "invalid", "unsupported")
 
 
 @dataclass
@@ -37,6 +48,7 @@ class FileRef:
     name: str
     url: str
     page_id: str
+    kind: str | None = None  # 색인 대상 형식, 대상이 아니면 None
     block_id: str | None = None
     prop: str | None = None
 
@@ -46,9 +58,9 @@ class RunStats:
     mode: str = ""
     pages_listed: int = 0
     pages_scanned: int = 0
-    pdfs_seen: int = 0
-    pdfs_indexed: int = 0
-    pdf_errors: int = 0
+    files_seen: int = 0
+    files_indexed: int = 0
+    file_errors: int = 0
     removed_files: int = 0
     removed_pages: int = 0
     api_calls: int = 0
@@ -97,11 +109,8 @@ def name_from_url(url: str) -> str:
     return unquote(urlparse(url).path.rsplit("/", 1)[-1])
 
 
-def _is_pdf_name(name: str) -> bool:
-    return name.lower().endswith(".pdf")
-
-
-def pdfs_in_block(b: dict, page_id: str) -> FileRef | None:
+def attachment_in_block(b: dict, page_id: str) -> FileRef | None:
+    """파일·PDF 블록의 첨부 파일. 형식과 관계없이 돌려준다(외부 링크는 제외)."""
     t = b.get("type")
     if t not in ("file", "pdf"):
         return None
@@ -110,15 +119,15 @@ def pdfs_in_block(b: dict, page_id: str) -> FileRef | None:
         return None
     url = (body.get("file") or {}).get("url", "")
     name = body.get("name") or name_from_url(url)
-    if t == "file" and not _is_pdf_name(name):
-        return None
     fid = file_id_from_url(url)
     if not fid:
         return None
-    return FileRef(fid, name, url, page_id, block_id=b["id"])
+    kind = "pdf" if t == "pdf" else kind_of(name, name_from_url(url))
+    return FileRef(fid, name, url, page_id, kind=kind, block_id=b["id"])
 
 
-def pdfs_in_properties(page: dict) -> list[FileRef]:
+def attachments_in_properties(page: dict) -> list[FileRef]:
+    """"파일과 미디어" 속성의 첨부 파일. 표시 이름은 바꿀 수 있으므로 형식은 URL 의 파일 이름으로도 확인한다."""
     out = []
     for pname, prop in (page.get("properties") or {}).items():
         if prop.get("type") != "files":
@@ -129,8 +138,8 @@ def pdfs_in_properties(page: dict) -> list[FileRef]:
             url = f["file"].get("url", "")
             name = f.get("name") or name_from_url(url)
             fid = file_id_from_url(url)
-            if fid and _is_pdf_name(name):
-                out.append(FileRef(fid, name, url, page["id"], prop=pname))
+            if fid:
+                out.append(FileRef(fid, name, url, page["id"], kind=kind_of(name, name_from_url(url)), prop=pname))
     return out
 
 
@@ -146,7 +155,7 @@ class Indexer:
     # ---- 페이지 블록 스캔 ----
     def walk_blocks(self, block_id: str, page_id: str) -> Iterator[FileRef]:
         for b in self.n.block_children(block_id):
-            ref = pdfs_in_block(b, page_id)
+            ref = attachment_in_block(b, page_id)
             if ref:
                 yield ref
             if b.get("has_children") and b.get("type") not in ("child_page", "child_database"):
@@ -221,52 +230,69 @@ class Indexer:
     def _refresh_url(self, ref: FileRef) -> str | None:
         """서명 URL 이 만료되면 블록·페이지를 다시 조회해 새 URL 을 받는다."""
         if ref.block_id:
-            new = pdfs_in_block(self.n.block(ref.block_id), ref.page_id)
+            new = attachment_in_block(self.n.block(ref.block_id), ref.page_id)
             return new.url if new else None
-        for f in pdfs_in_properties(self.n.page(ref.page_id)):
+        for f in attachments_in_properties(self.n.page(ref.page_id)):
             if f.file_id == ref.file_id:
                 return f.url
         return None
 
+    def _extract(self, ref: FileRef) -> tuple[list[tuple[str | None, str]], int | None, str, str | None]:
+        """(구간 목록, 크기, 상태, 오류 설명). 크기 초과는 TooLarge, 형식 불일치는 InvalidFile 을 낸다."""
+        if ref.kind == "pdf":
+            data, size, skip = self._download(ref)
+            if skip:
+                raise TooLarge(f"{self.cfg.max_pdf_mb}MB 초과", size)
+            pages = extract_pages(data)
+            ok = has_text_layer(pages)
+            return [(None, p) for p in pages], size, ("ok" if ok else "no_text"), \
+                (None if ok else "텍스트 레이어 없음(스캔본 추정)")
+        f = RangeFile(self.http, ref.url, lambda: self._refresh_url(ref), self.cfg.max_pdf_mb * 1024 * 1024)
+        try:
+            sections = extract_office(f, ref.kind)
+        finally:
+            f.close()
+        ok = office_has_text(sections)
+        return [(s.label, s.text) for s in sections], f.size, ("ok" if ok else "no_text"), \
+            (None if ok else "추출한 텍스트가 거의 없음")
+
     def process_file(self, ref: FileRef, run: int, st: RunStats) -> None:
-        st.pdfs_seen += 1
+        st.files_seen += 1
         old = self.s.file(ref.file_id)
         excluded = self.excluded(ref.page_id)
-        if old is not None and not excluded and old["status"] in ("ok", "no_text", "too_large", "not_pdf"):
+        save = lambda *a: self.s.save_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name,  # noqa: E731
+                                           ref.kind, *a, run)
+        if old is not None and not excluded and old["status"] in DONE_STATUSES \
+                and not (old["status"] == "unsupported" and ref.kind):
             self.s.touch_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name, run)
             return
         if excluded:
-            self.s.save_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name,
-                             None, "excluded", None, None, run)
+            save(None, "excluded", None, None)
+            return
+        if ref.kind is None:
+            save(None, "unsupported", None, None)
             return
         try:
-            data, size, skip = self._download(ref)
-            if skip:
-                self.s.save_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name,
-                                 size, skip, f"{self.cfg.max_pdf_mb}MB 초과", None, run)
-                return
-            pages = extract_pages(data)
-            status = "ok" if has_text_layer(pages) else "no_text"
-            self.s.save_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name,
-                             size, status, None if status == "ok" else "텍스트 레이어 없음(스캔본 추정)",
-                             pages, run)
-            st.pdfs_indexed += 1
-            self.progress(f"색인: {ref.name} ({len(pages)}쪽, {status})")
-        except NotPdf as e:
-            self.s.save_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name,
-                             None, "not_pdf", str(e), None, run)
+            sections, size, status, error = self._extract(ref)
+            save(size, status, error, sections)
+            st.files_indexed += 1
+            self.progress(f"색인: {ref.name} ({len(sections)}개 구간, {status})")
+        except TooLarge as e:
+            size = e.args[1] if len(e.args) > 1 else None
+            save(size, "too_large", str(e.args[0]), None)
+        except InvalidFile as e:
+            save(None, "invalid", str(e), None)
         except NotionError:
             raise
         except Exception as e:  # noqa: BLE001 - 파일 하나의 실패로 전체 색인을 멈추지 않는다
-            st.pdf_errors += 1
-            self.s.save_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name,
-                             None, "error", f"{type(e).__name__}: {e}"[:500], None, run)
-            log.warning("PDF 처리 실패 %s: %s", ref.name, e)
+            st.file_errors += 1
+            save(None, "error", f"{type(e).__name__}: {e}"[:500], None)
+            log.warning("파일 처리 실패 %s: %s", ref.name, e)
 
     def scan_page(self, page: dict, run: int, st: RunStats) -> None:
         pid = page["id"]
         t0, c0 = time.time(), self.n.calls
-        refs = pdfs_in_properties(page)
+        refs = attachments_in_properties(page)
         refs += list(self.walk_blocks(pid, pid))
         st.pages_scanned += 1
         current = set()
@@ -275,11 +301,11 @@ class Indexer:
                 continue
             current.add(ref.file_id)
             self.process_file(ref, run, st)
-        # 페이지에서 빠진 PDF 는 바로 삭제한다(페이지 스캔은 완전하므로 안전).
+        # 페이지에서 빠진 첨부 파일은 바로 삭제한다(페이지 스캔은 완전하므로 안전).
         for fid in self.s.files_of_page(pid):
             if fid not in current:
                 self.s.delete_file(fid)
-        self.s.mark_scanned(pid, page.get("last_edited_time", ""))
+        self.s.mark_scanned(pid, page.get("last_edited_time", ""), SCAN_VERSION)
         took = time.time() - t0
         if took > 30:
             log.info("오래 걸린 페이지 %s: %.0f초, API 호출 %d회", pid, took, self.n.calls - c0)
@@ -293,7 +319,7 @@ class Indexer:
             "mode": st.mode, "done": done,
             "elapsed_min": round(mins, 1),
             "pages_listed": st.pages_listed, "pages_scanned": st.pages_scanned,
-            "pdfs_found": st.pdfs_seen, "pdfs_newly_indexed": st.pdfs_indexed,
+            "files_found": st.files_seen, "files_newly_indexed": st.files_indexed,
             "pages_per_min": round(st.pages_listed / mins, 1),
             # 최근 수정 순으로 진행하므로, 이 시각보다 최근에 수정된 페이지는 이미 처리되었다.
             "processed_back_to": position,
@@ -311,7 +337,8 @@ class Indexer:
         if full is None:
             last_full = self.s.get_meta("last_full_ok")
             full = last_full is None or (
-                datetime.now(timezone.utc) - _parse_ts(last_full) > timedelta(days=self.cfg.full_days))
+                datetime.now(timezone.utc) - _parse_ts(last_full) > timedelta(days=self.cfg.full_days)) or (
+                self.s.get_meta("full_scan_version") != str(SCAN_VERSION))
         st.mode = "full" if full else "incremental"
         watermark = None
         if not full:
@@ -333,7 +360,8 @@ class Indexer:
                 prev = self.s.page(pid)
                 pt, parent = parent_of(page)
                 self.s.upsert_page(pid, page_title(page), page.get("url", ""), pt, parent, edited, run)
-                if not rescan and prev is not None and prev["scanned_edited"] == edited:
+                if (not rescan and prev is not None and prev["scanned_edited"] == edited
+                        and prev["scan_version"] >= SCAN_VERSION):
                     # 바뀌지 않은 페이지: 파일만 "보았음"으로 표시한다.
                     self.s.db.execute("UPDATE files SET seen_run=? WHERE page_id=?", (run, pid))
                     continue
@@ -348,12 +376,13 @@ class Indexer:
                 if st.pages_listed % 25 == 0:
                     self._save_progress(st, started, edited)
                 if st.pages_listed % 200 == 0:
-                    self.progress(f"페이지 {st.pages_listed}개 확인, PDF {st.pdfs_seen}개 발견")
+                    self.progress(f"페이지 {st.pages_listed}개 확인, 첨부 파일 {st.files_seen}개 발견")
             # 페이지 단위 오류(404 등)는 해당 파일을 유지한 채 진행했으므로 정리해도 안전하다.
             if full:
                 self.s.set_meta("pages_total_last_full", str(st.pages_listed))
                 st.removed_files, st.removed_pages = self.s.prune(run)
                 self.s.set_meta("last_full_ok", start_iso)
+                self.s.set_meta("full_scan_version", str(SCAN_VERSION))
             self.s.set_meta("last_ok_start", start_iso)
             self.s.set_meta("last_error", None if not st.errors else "; ".join(st.errors[:5]))
         except Exception as e:
