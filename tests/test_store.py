@@ -87,3 +87,48 @@ def test_parse_sections_rejects_huge_numbers():
 
     with pytest.raises(ValueError):
         parse_sections("99999999999999999999")
+
+
+def test_short_term_ranks_before_limit(tmp_path):
+    """2글자 검색어는 일치하는 구간이 많아도 많이 나온 구간을 먼저 돌려준다."""
+    s = Store(tmp_path / "t.db")
+    s.upsert_page("p1", "p", "", "workspace", None, "", 1)
+    for i in range(2100):
+        s.save_file(f"f{i}", "p1", None, None, f"{i}.pdf", "pdf", 1, "ok", None, [(None, "대출 한 번")], 1)
+    s.save_file("best", "p1", None, None, "best.pdf", "pdf", 1, "ok", None, [(None, "대출 " * 6)], 1)
+    assert s.search("대출", limit=1)[0].file_name == "best.pdf"
+
+
+def test_unicode_normalized_and_control_chars(tmp_path):
+    import unicodedata
+
+    s = Store(tmp_path / "t.db")
+    s.upsert_page("p1", "p", "", "workspace", None, "", 1)
+    nfd = unicodedata.normalize("NFD", "근로계약서 해지 조항")
+    s.save_file("f1", "p1", None, None, "a.pdf", "pdf", 2, "ok", None,
+                [(None, nfd), (None, "앞부분\x00뒷부분 끝 The proﬁle")], 1)
+    assert [h.section for h in s.search("근로계약서")] == [1]
+    assert [h.section for h in s.search("해지")] == [1]
+    assert [h.section for h in s.search("끝")] == [2]
+    assert [h.section for h in s.search("profile")] == [2]
+    assert s.search("\x00") == []
+    assert s.search("ab\x00c") == []
+
+
+def test_snippet_keeps_literal_asterisks():
+    assert make_snippet("계좌 110-****-1234 입금", ["입금"]) == "계좌 110-****-1234 **입금**"
+    assert make_snippet("주문시 주의", ["주문", "시주의"]) == "**주문시 주의**"
+
+
+def test_finds_chunks_stored_by_previous_version(tmp_path):
+    """이전 버전은 NFKC 없이 compact 를 저장했다. ㈜·①·전각 문자 검색어로 그런 구간도 찾는다."""
+    s = Store(tmp_path / "t.db")
+    s.upsert_page("p1", "p", "", "workspace", None, "", 1)
+    s.save_file("f1", "p1", None, None, "a.pdf", "pdf", 1, "ok", None, [(None, "x")], 1)
+    old = "㈜가나다 제①항 ＡＩ모델 100㎡"
+    s.db.execute("DELETE FROM chunks WHERE file_id='f1'")
+    s.db.execute("INSERT INTO chunks(file_id, page_no, text, compact) VALUES ('f1', 1, ?, ?)",
+                 (old, old.replace(" ", "").lower()))
+    for q in ("㈜가나다", "①", "ＡＩ모델", "㎡"):  # 이전 버전에서 찾던 검색어
+        assert [h.file_id for h in s.search(q)] == ["f1"], q
+    assert "**㈜가나다**" in s.search("㈜가나다")[0].snippet

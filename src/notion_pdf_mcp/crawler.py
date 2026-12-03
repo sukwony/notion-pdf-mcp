@@ -154,13 +154,24 @@ class Indexer:
         self.progress = progress or (lambda msg: log.info(msg))
 
     # ---- 페이지 블록 스캔 ----
-    def walk_blocks(self, block_id: str, page_id: str) -> Iterator[FileRef]:
+    def walk_blocks(self, block_id: str, page_id: str, failed: list[str] | None = None) -> Iterator[FileRef]:
+        """블록 트리의 첨부 파일. failed 를 넘기면 하위 블록 하나를 읽지 못해도(400·403·404 등) 나머지를 계속 읽고
+        읽지 못한 블록을 failed 에 기록한다. 맨 위(페이지) 블록을 읽지 못하면 그대로 오류를 낸다."""
         for b in self.n.block_children(block_id):
             ref = attachment_in_block(b, page_id)
             if ref:
                 yield ref
             if b.get("has_children") and b.get("type") not in ("child_page", "child_database"):
-                yield from self.walk_blocks(b["id"], page_id)
+                if failed is None:
+                    yield from self.walk_blocks(b["id"], page_id)
+                    continue
+                try:
+                    yield from self.walk_blocks(b["id"], page_id, failed)
+                except NotionError as e:
+                    # 인증 오류, 재시도를 다 쓴 429·5xx 는 다른 페이지에도 해당하므로 그대로 낸다.
+                    if e.status == 401 or e.status == 429 or e.status >= 500:
+                        raise
+                    failed.append(f"block {b['id']}: {e}")
 
     # ---- 상위 경로(제외 목록·경로 표시) ----
     def resolve_ancestors(self, page_id: str, limit: int = 30) -> list[str]:
@@ -297,8 +308,12 @@ class Indexer:
         pid = page["id"]
         t0, c0 = time.time(), self.n.calls
         refs = attachments_in_properties(page)
-        refs += list(self.walk_blocks(pid, pid))
+        failed: list[str] = []
+        refs += list(self.walk_blocks(pid, pid, failed))
         st.pages_scanned += 1
+        if failed:
+            st.errors.extend(f"page {pid}: {f}" for f in failed)
+            log.warning("페이지 %s 에서 읽지 못한 블록 %d개: %s", pid, len(failed), failed[0])
         current = set()
         all_ok = True
         for ref in refs:
@@ -306,13 +321,19 @@ class Indexer:
                 continue
             current.add(ref.file_id)
             all_ok &= self.process_file(ref, run, st)
-        # 페이지에서 빠진 첨부 파일은 바로 삭제한다(페이지 스캔은 완전하므로 안전).
+        # 페이지에서 빠진 첨부 파일은 바로 삭제한다. 읽지 못한 블록이 있으면 그 안의 파일일 수 있으므로
+        # 삭제하지 않고 이번 실행에서 본 것으로 기록한다(전체 색인의 prune 에서 지우지 않도록).
         for fid in self.s.files_of_page(pid):
-            if fid not in current:
+            if fid in current:
+                continue
+            if failed:
+                self.s.db.execute("UPDATE files SET seen_run=? WHERE file_id=?", (run, fid))
+            else:
                 self.s.delete_file(fid)
-        # 일시적 오류로 끝난 파일이 있으면 스캔 완료로 기록하지 않는다. 전체 색인은 이 페이지를 다시 스캔하고,
-        # 증분 색인은 _retry_error_pages 에서 다시 시도한다.
-        if all_ok:
+        # 일시적 오류로 끝난 파일이 있거나 읽지 못한 블록이 있으면 스캔 완료로 기록하지 않는다.
+        # 전체 색인은 이 페이지를 다시 스캔한다. 증분 색인은 오류 파일이 있는 페이지만 _retry_error_pages 에서
+        # 다시 시도하므로, 읽지 못한 블록만 있는 페이지는 페이지가 수정되거나 다음 전체 색인 때 다시 본다.
+        if all_ok and not failed:
             self.s.mark_scanned(pid, page.get("last_edited_time", ""), SCAN_VERSION)
         took = time.time() - t0
         if took > 30:
@@ -470,10 +491,21 @@ def _unlock(fh: IO[str]) -> None:
     fcntl.flock(fh, fcntl.LOCK_UN)
 
 
+def _try_lock_retry(fh: IO[str], tries: int, wait: float) -> bool:
+    """잠금을 몇 번 다시 시도한다. is_running() 이 상태 확인을 위해 잠금을 잠깐 잡는 동안
+    색인이 시작되거나 다른 확인과 겹쳐도 실행 중으로 잘못 판단하지 않도록 한다."""
+    for i in range(tries):
+        if _try_lock(fh):
+            return True
+        if i < tries - 1:
+            time.sleep(wait)
+    return False
+
+
 def is_running() -> bool:
     """색인 프로세스가 잠금을 쥐고 있는지 확인한다(프로세스가 강제 종료되어도 정확하다)."""
     with open(data_dir() / "index.lock", "a") as fh:
-        if not _try_lock(fh):
+        if not _try_lock_retry(fh, 3, 0.05):
             return True
         _unlock(fh)
         return False
@@ -487,7 +519,7 @@ class RunLock:
     def __enter__(self) -> "RunLock":
         # "w" 로 열면 Windows 에서 다른 프로세스가 잠근 파일을 자르려다 실패하므로 "a" 로 연다.
         self.fh = open(self.path, "a")
-        if not _try_lock(self.fh):
+        if not _try_lock_retry(self.fh, 10, 0.1):
             self.fh.close()
             raise AlreadyRunning("다른 색인 작업이 실행 중입니다.")
         return self

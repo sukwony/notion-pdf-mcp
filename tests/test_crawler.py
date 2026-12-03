@@ -384,3 +384,23 @@ def test_error_retry_of_deleted_page_waits_for_interval(tmp_path):
     assert not idx.run(full=False).errors  # 12시간 안에는 다시 시도하지 않는다
     idx.run(full=True)
     assert store.file(FID1) is None  # 전체 색인에서 정리된다
+
+
+def test_unreadable_nested_block_does_not_block_page(tmp_path):
+    """하위 블록 하나를 읽지 못해도 나머지 첨부는 색인하고, 그 페이지는 스캔 완료로 기록하지 않는다."""
+    n, store, idx, _ = setup(tmp_path)
+    n.children["p1"].append({"id": "gone1", "type": "synced_block", "has_children": True, "synced_block": {}})
+    st = idx.run(full=True)
+    assert store.search("계약서 본문")
+    assert any("gone1" in e for e in st.errors)
+    assert store.page("p1")["scanned_edited"] in (None, "")
+
+
+def test_file_kept_when_its_block_cannot_be_read(tmp_path):
+    """읽지 못한 블록 안에 있을 수 있는 기존 파일은 지우지 않는다(전체 색인의 정리에서도)."""
+    n, store, idx, _ = setup(tmp_path)
+    idx.run(full=True)
+    n.children["p1"] = [{"id": "gone1", "type": "synced_block", "has_children": True, "synced_block": {}}]
+    n.pages[0]["last_edited_time"] = "2026-01-03T00:00:00.000Z"
+    idx.run(full=True)
+    assert store.search("계약서 본문")

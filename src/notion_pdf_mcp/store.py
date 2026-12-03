@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -87,16 +88,33 @@ _ADDED_COLUMNS = [
 ]
 
 
+# 제어 문자(NUL 등)와 소프트 하이픈. NUL 이 있으면 LIKE 비교가 그 뒤를 보지 못하고 FTS 구문 오류가 난다.
+_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\xad]")
+
+
 def compact(s: str) -> str:
-    return _WS.sub("", s).lower()
+    """검색 비교용 문자열. 한글 자모 분리형(NFD)·호환 문자·합자를 NFKC 로 맞추고 공백·제어 문자를 지운다.
+    저장하는 본문과 검색어에 모두 적용하므로 양쪽이 같은 형태가 된다."""
+    return _WS.sub("", _CTRL.sub("", unicodedata.normalize("NFKC", s))).lower()
+
+
+def _legacy_compact(s: str) -> str:
+    """NFKC 를 적용하지 않던 이전 compact. 이전 버전이 색인한 구간은 이 형태로 저장되어 있다."""
+    return _WS.sub("", _CTRL.sub("", s)).lower()
+
+
+def term_forms(term: str) -> list[str]:
+    """검색어 하나를 비교할 형태들. 이전 버전이 저장한 구간(NFKC 미적용)도 찾도록 두 형태를 모두 쓴다."""
+    return [t for t in dict.fromkeys((compact(term), _legacy_compact(term))) if t]
 
 
 def normalize_text(s: str) -> str:
-    return _WS.sub(" ", s).strip()
+    return _WS.sub(" ", _CTRL.sub("", s)).strip()
 
 
 def normalize_lines(s: str) -> str:
     """Office 텍스트용: 줄(문단·행)과 탭(셀 구분)은 유지하고 나머지 공백만 줄인다."""
+    s = _CTRL.sub("", s)
     return "\n".join(x for x in (_LINE_WS.sub(" ", line).strip() for line in s.split("\n")) if x)
 
 
@@ -253,23 +271,28 @@ class Store:
         return " / ".join(reversed(names))
 
     def search(self, query: str, limit: int = 10) -> list[Hit]:
-        terms = [compact(t) for t in query.split()]
-        terms = [t for t in dict.fromkeys(terms) if t]
-        if not terms:
+        groups = [g for g in (term_forms(t) for t in dict.fromkeys(query.split())) if g]
+        groups = list({tuple(g): g for g in groups}.values())
+        if not groups:
             return []
-        long_terms = [t for t in terms if len(t) >= 3]
-        short_terms = [t for t in terms if len(t) < 3]
+        terms = [t for g in groups for t in g]  # 발췌문 강조용
+        # 형태 중 하나라도 3글자 미만이면 trigram 으로 찾지 못하므로 그 단어는 LIKE 로 비교한다.
+        long_groups = [g for g in groups if min(map(len, g)) >= 3]
+        short_groups = [g for g in groups if min(map(len, g)) < 3]
+        short_terms = [t for g in short_groups for t in g]
         where, params = [], []
-        for t in short_terms:
-            esc = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            where.append("c.compact LIKE ? ESCAPE '\\'")
-            params.append(f"%{esc}%")
+        for g in short_groups:
+            where.append("(" + " OR ".join("c.compact LIKE ? ESCAPE '\\'" for _ in g) + ")")
+            for t in g:
+                esc = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                params.append(f"%{esc}%")
         sql = (
             "SELECT c.file_id, c.page_no, c.label, c.text, c.compact, f.name, f.kind, f.page_count, f.page_id, "
             "p.title AS ptitle, p.url AS purl, p.last_edited AS pedited "
         )
-        if long_terms:
-            match = " AND ".join('"' + t.replace('"', '""') + '"' for t in long_terms)
+        if long_groups:
+            match = " AND ".join("(" + " OR ".join('"' + t.replace('"', '""') + '"' for t in g) + ")"
+                                 for g in long_groups)
             sql += ("FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
                     "JOIN files f ON f.file_id = c.file_id LEFT JOIN pages p ON p.id = f.page_id "
                     "WHERE chunks_fts MATCH ? ")
@@ -278,11 +301,16 @@ class Store:
                 sql += "AND " + " AND ".join(where) + " "
             sql += "ORDER BY bm25(chunks_fts) LIMIT 500"
         else:
+            # 결과를 자르기 전에 검색어가 나온 횟수(같으면 최근 색인)로 정렬한다. 2글자 단어는 일치하는 구간이 많아
+            # 정렬 없이 자르면 오래된 구간만 남는다.
+            score = " + ".join("(length(c.compact) - length(replace(c.compact, ?, ''))) / length(?)"
+                               for _ in short_terms)
+            for t in short_terms:
+                params += [t, t]
             sql += ("FROM chunks c JOIN files f ON f.file_id = c.file_id LEFT JOIN pages p ON p.id = f.page_id "
-                    "WHERE " + " AND ".join(where) + " LIMIT 2000")
+                    "WHERE " + " AND ".join(where) + f" ORDER BY {score} DESC, c.id DESC LIMIT ?")
+            params.append(limit)
         rows = self.db.execute(sql, params).fetchall()
-        if not long_terms:
-            rows.sort(key=lambda r: -sum(r["compact"].count(t) for t in terms))
         hits = []
         for r in rows[:limit]:
             hits.append(Hit(
@@ -344,8 +372,15 @@ def make_snippet(text: str, terms: list[str], width: int = 90) -> str:
     a = max(0, first.start() - width)
     b = min(len(text), first.end() + width)
     s = text[a:b]
-    for p in pats:
-        s = p.sub(lambda m: f"**{m.group(0)}**", s)
-    s = s.replace("****", "")  # 붙어 있는 강조 구간 합치기
+    # 겹치거나 붙어 있는 일치 구간을 합친 뒤 한 번에 표시한다(본문의 * 는 그대로 둔다).
+    spans = sorted((m.start(), m.end()) for p in pats for m in p.finditer(s) if m.end() > m.start())
+    merged: list[list[int]] = []
+    for st, en in spans:
+        if merged and st <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], en)
+        else:
+            merged.append([st, en])
+    for st, en in reversed(merged):
+        s = s[:st] + "**" + s[st:en] + "**" + s[en:]
     s = _WS.sub(" ", s)  # Office 텍스트의 줄바꿈·탭은 발췌문에서 한 줄로 표시한다
     return ("…" if a > 0 else "") + s + ("…" if b < len(text) else "")

@@ -71,7 +71,8 @@ def index_status() -> dict:
         st["progress"] = json.loads(prog)
         total = st["progress"].get("pages_total_estimate")
         rate = st["progress"].get("pages_per_min")
-        if st["running"] and total and rate:
+        # 증분 색인은 기준 시각에 도달하면 끝나므로 전체 페이지 수 기준의 예상 시간은 맞지 않는다.
+        if st["running"] and st["progress"].get("mode") == "full" and total and rate:
             remain = max(total - st["progress"]["pages_listed"], 0)
             st["progress"]["eta_hours"] = round(remain / rate / 60, 1)
     return st

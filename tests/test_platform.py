@@ -241,3 +241,46 @@ def test_schtasks_failure_prints_one_line(monkeypatch, capsys):
     assert cli.main(["schedule", "run"]) == 1
     err = capsys.readouterr().err.strip()
     assert err == "오류: schtasks /run 실패: 작업이 없습니다"
+
+
+def test_pre_run_error_recorded_in_status(monkeypatch):
+    """토큰·설정 오류처럼 색인 시작 전에 끝난 실패도 index_status 의 last_error 에 표시한다."""
+    from notion_pdf_mcp import cli, service
+
+    def once(args, log):
+        raise secrets.CredentialError("토큰 없음")
+
+    monkeypatch.setattr(cli, "_index_once", once)
+    assert cli.main(["index"]) == 1
+    assert "토큰 없음" in service.index_status()["runs"]["last_error"]
+
+
+def test_eta_only_for_full_runs(monkeypatch):
+    import json
+
+    from notion_pdf_mcp import crawler, service
+    from notion_pdf_mcp.config import db_path
+    from notion_pdf_mcp.store import Store
+
+    monkeypatch.setattr(crawler, "is_running", lambda: True)
+    s = Store(db_path())
+    for mode, has_eta in (("incremental", False), ("full", True)):
+        s.set_meta("progress", json.dumps({"mode": mode, "pages_listed": 100, "pages_per_min": 50,
+                                           "pages_total_estimate": 225000}))
+        assert ("eta_hours" in service.index_status()["progress"]) is has_eta
+
+
+def test_status_check_does_not_make_indexer_skip(monkeypatch):
+    """상태 확인이 잠금을 잠깐 잡는 동안 색인이 시작되어도 건너뛰지 않는다."""
+    import threading
+
+    from notion_pdf_mcp import crawler
+    from notion_pdf_mcp.config import data_dir
+
+    fh = open(data_dir() / "index.lock", "a")
+    assert crawler._try_lock(fh)
+    t = threading.Timer(0.2, lambda: (crawler._unlock(fh), fh.close()))
+    t.start()
+    with crawler.RunLock():
+        pass
+    t.join()

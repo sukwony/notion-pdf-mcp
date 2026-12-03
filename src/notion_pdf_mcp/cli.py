@@ -48,6 +48,16 @@ def _is_permanent(e: Exception) -> bool:
     return isinstance(e, (CredentialError, ConfigError)) or (isinstance(e, NotionError) and e.status == 401)
 
 
+def _record_error(e: Exception, log: logging.Logger) -> None:
+    """색인을 시작하기 전의 오류(토큰·설정)도 index_status 의 last_error 에 표시되도록 기록한다."""
+    from .store import Store, now_iso
+
+    try:
+        Store(db_path()).set_meta("last_error", f"{now_iso()} {type(e).__name__}: {e}"[:1000])
+    except Exception:  # noqa: BLE001 - 기록 실패가 원래 오류를 가리지 않도록 한다
+        log.warning("오류를 상태에 기록하지 못했습니다.", exc_info=True)
+
+
 def cmd_index(args: argparse.Namespace) -> int:
     _setup_logging(args.verbose)
     log = logging.getLogger("notion_pdf_mcp")
@@ -58,6 +68,7 @@ def cmd_index(args: argparse.Namespace) -> int:
             # 오류는 여기서 기록하고 종료 코드 1로 끝낸다(main 에서 다시 출력하지 않는다).
             if _is_permanent(e):
                 log.error("색인이 실패했습니다: %s", e)  # 사용자가 고칠 오류라 traceback 은 남기지 않는다
+                _record_error(e, log)
                 return 1
             if not args.retry:
                 log.exception("색인이 실패했습니다.")
