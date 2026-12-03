@@ -2,9 +2,9 @@ from pathlib import Path
 
 import pymupdf
 import pytest
+from conftest import make_pdf
 
 from notion_pdf_mcp.extract import extract_pages
-from conftest import make_pdf
 
 
 def test_pdf_with_bytes_before_header():

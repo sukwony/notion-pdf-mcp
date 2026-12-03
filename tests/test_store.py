@@ -135,9 +135,9 @@ def test_finds_chunks_stored_by_previous_version(tmp_path):
 
 
 # ---- 첨부 파일 처리 상태 규칙 ----
-from datetime import datetime, timedelta, timezone  # noqa: E402
+from datetime import UTC, datetime, timedelta
 
-from notion_pdf_mcp.store import ERROR, EXCLUDED, INVALID, OK, UNSUPPORTED  # noqa: E402
+from notion_pdf_mcp.store import ERROR, EXCLUDED, INVALID, OK, UNSUPPORTED
 
 
 def _begin(s, fid, kind="pdf", excluded=False, run=2, page="p1", name="a.pdf"):
@@ -198,7 +198,7 @@ def test_claim_error_retry_pages_waits_for_interval(tmp_path):
     s = Store(tmp_path / "t.db")
     s.save_file("e1", "p1", "b", None, "a.pdf", "pdf", None, ERROR, "503", None, 1)
     s.save_file("ok", "p2", "b", None, "b.pdf", "pdf", 1, OK, None, None, 1)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     assert list(s.claim_error_retry_pages(now)) == []  # 방금 실패했다
     t = now + timedelta(hours=13)
     assert list(s.claim_error_retry_pages(t)) == ["p1"]
@@ -212,7 +212,7 @@ def test_claim_error_retry_pages_stamps_only_claimed_page_errors(tmp_path):
         s.save_file(fid, pid, "b", None, "a.pdf", "pdf", None, ERROR, "503", None, 1)
     s.save_file("ok1", "p1", "b", None, "b.pdf", "pdf", 1, OK, None, None, 1)
     ok_at = s.file("ok1")["indexed_at"]
-    t = datetime.now(timezone.utc) + timedelta(hours=13)
+    t = datetime.now(UTC) + timedelta(hours=13)
     it = s.claim_error_retry_pages(t)
     first = next(it)
     del it  # 실행이 중간에 끝났다

@@ -29,7 +29,7 @@ def _validate(token: str) -> str:
 def _mac_store(token: str) -> None:
     # -i 모드로 stdin 을 통해 전달해 토큰이 프로세스 인자에 노출되지 않게 한다.
     cmd = f'add-generic-password -U -s {CREDENTIAL_SERVICE} -a {CREDENTIAL_ACCOUNT} -w "{token}"\n'
-    r = subprocess.run([SECURITY, "-i"], input=cmd, text=True, capture_output=True)
+    r = subprocess.run([SECURITY, "-i"], input=cmd, text=True, capture_output=True, check=False)
     if r.returncode != 0:
         raise CredentialError(f"키체인 저장 실패: {r.stderr.strip()}")
 
@@ -40,6 +40,7 @@ def _mac_load() -> str | None:
         capture_output=True,
         text=True,
         timeout=20,
+        check=False,  # 항목이 없으면 실패한다
     )
     return r.stdout if r.returncode == 0 else None
 

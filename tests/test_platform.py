@@ -33,9 +33,8 @@ def test_run_lock_blocks_second_run():
     assert not is_running()
     with RunLock():
         assert is_running()
-        with pytest.raises(AlreadyRunning):
-            with RunLock():
-                pass
+        with pytest.raises(AlreadyRunning), RunLock():
+            pass
     assert not is_running()
     with RunLock():  # 풀린 뒤에는 다시 잡을 수 있다
         pass
@@ -51,7 +50,7 @@ def test_task_xml_settings():
     xml = task_xml(s, r"C:\Users\홍 길동\uv\tools\notion-pdf-mcp\Scripts\pythonw.exe",
                    datetime(2026, 12, 2, 9, 0, 0))
     root = ET.fromstring(xml.split("\n", 1)[1])  # UTF-16 선언은 문자열 파싱에서 제외
-    get = lambda path: root.find(path, NS).text  # noqa: E731
+    get = lambda path: root.find(path, NS).text
     assert get("t:Triggers/t:TimeTrigger/t:Repetition/t:Interval") == "PT3H"
     assert get("t:Triggers/t:TimeTrigger/t:StartBoundary") == "2026-12-02T09:00:00"
     assert get("t:Settings/t:ExecutionTimeLimit") == "PT0S"
@@ -111,15 +110,15 @@ def test_task_xml_accepted_by_schtasks(tmp_path):
     p = tmp_path / "task.xml"
     p.write_text(xml, encoding="utf-16")
     try:
-        r = subprocess.run(["schtasks", "/create", "/tn", name, "/xml", str(p), "/f"], capture_output=True, text=True)
+        r = subprocess.run(["schtasks", "/create", "/tn", name, "/xml", str(p), "/f"], capture_output=True, text=True, check=False)
         assert r.returncode == 0, r.stderr or r.stdout
         # 조회 출력은 콘솔 코드 페이지라 디코딩하지 않고 바이트로 비교한다.
-        r = subprocess.run(["schtasks", "/query", "/tn", name, "/xml"], capture_output=True)
+        r = subprocess.run(["schtasks", "/query", "/tn", name, "/xml"], capture_output=True, check=False)
         assert r.returncode == 0
         assert b"PT0S" in r.stdout or "PT0S".encode("utf-16-le") in r.stdout
     finally:
-        subprocess.run(["schtasks", "/end", "/tn", name], capture_output=True)
-        subprocess.run(["schtasks", "/delete", "/tn", name, "/f"], capture_output=True)
+        subprocess.run(["schtasks", "/end", "/tn", name], capture_output=True, check=False)
+        subprocess.run(["schtasks", "/delete", "/tn", name, "/f"], capture_output=True, check=False)
 
 
 def test_token_roundtrip_and_missing(monkeypatch):
@@ -277,7 +276,7 @@ def test_status_check_does_not_make_indexer_skip(monkeypatch):
     from notion_pdf_mcp import crawler
     from notion_pdf_mcp.config import data_dir
 
-    fh = open(data_dir() / "index.lock", "a")
+    fh = open(data_dir() / "index.lock", "a")  # noqa: SIM115 - 타이머가 닫는다
     assert crawler._try_lock(fh)
     t = threading.Timer(0.2, lambda: (crawler._unlock(fh), fh.close()))
     t.start()

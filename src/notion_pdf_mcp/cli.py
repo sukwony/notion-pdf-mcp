@@ -54,7 +54,7 @@ def _record_error(e: Exception, log: logging.Logger) -> None:
 
     try:
         Store(db_path()).set_meta("last_error", f"{now_iso()} {type(e).__name__}: {e}"[:1000])
-    except Exception:  # noqa: BLE001 - 기록 실패가 원래 오류를 가리지 않도록 한다
+    except Exception:  # 기록 실패가 원래 오류를 가리지 않도록 한다
         log.warning("오류를 상태에 기록하지 못했습니다.", exc_info=True)
 
 
@@ -180,7 +180,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _ensure_streams() -> None:
     """pythonw.exe(작업 스케줄러)로 실행하면 stdout/stderr 가 None 이므로 파일로 보낸다."""
     if sys.stdout is None or sys.stderr is None:
-        f = open(log_path().with_name("task.out.log"), "a", encoding="utf-8", buffering=1)
+        f = open(log_path().with_name("task.out.log"), "a", encoding="utf-8", buffering=1)  # noqa: SIM115 - 프로세스가 끝날 때까지 쓴다
         sys.stdout = sys.stdout or f
         sys.stderr = sys.stderr or f
     if sys.platform == "win32":

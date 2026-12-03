@@ -1,11 +1,11 @@
 import httpx
 import pytest
+from conftest import make_pdf
 
 from notion_pdf_mcp.config import Settings
 from notion_pdf_mcp.crawler import Indexer, file_id_from_url
 from notion_pdf_mcp.notion import NotionError
 from notion_pdf_mcp.store import Store
-from conftest import make_pdf
 
 FID1 = "11111111-1111-1111-1111-111111111111"
 FID2 = "22222222-2222-2222-2222-222222222222"
@@ -95,7 +95,7 @@ def test_file_id_from_url():
 
 
 def test_full_index_finds_nested_and_property_pdfs(tmp_path):
-    n, store, idx, downloads = setup(tmp_path)
+    _n, store, idx, downloads = setup(tmp_path)
     st = idx.run(full=True)
     assert st.files_indexed == 2 and len(downloads) == 2
     hits = store.search("계약서 본문")
@@ -104,7 +104,7 @@ def test_full_index_finds_nested_and_property_pdfs(tmp_path):
 
 
 def test_unchanged_pages_not_rescanned_or_redownloaded(tmp_path):
-    n, store, idx, downloads = setup(tmp_path)
+    n, _store, idx, downloads = setup(tmp_path)
     idx.run(full=True)
     calls_before = n.calls
     idx.run(full=True)
@@ -142,7 +142,7 @@ def test_fatal_error_keeps_index(tmp_path):
 
 
 def test_incremental_stops_at_watermark(tmp_path):
-    n, store, idx, _ = setup(tmp_path)
+    _n, store, idx, _ = setup(tmp_path)
     idx.run(full=True)
     store.set_meta("last_ok_start", "2026-06-01T00:00:00Z")
     st = idx.run(full=False)
@@ -150,7 +150,7 @@ def test_incremental_stops_at_watermark(tmp_path):
 
 
 def test_scanned_pdf_marked_no_text(tmp_path):
-    n, store, idx, _ = setup(tmp_path)
+    _n, store, idx, _ = setup(tmp_path)
     import pymupdf
     doc = pymupdf.open(); doc.new_page(); blank = doc.tobytes()
     idx.http = make_http({FID1: blank, FID2: blank}, [])
@@ -159,15 +159,18 @@ def test_scanned_pdf_marked_no_text(tmp_path):
 
 
 def test_excluded_subtree(tmp_path):
-    n, store, idx, downloads = setup(tmp_path)
+    _n, store, idx, downloads = setup(tmp_path)
     idx.cfg.exclude_page_ids = {"p1"}
     idx.run(full=True)
     assert store.search("계약서") == [] and len(downloads) == 1
 
 
 # ---- Office 파일·모든 첨부 파일 기록·스캔 버전 ----
-from conftest import make_docx, make_pptx, make_xlsx  # noqa: E402
-from notion_pdf_mcp.crawler import SCAN_VERSION  # noqa: E402
+from datetime import UTC
+
+from conftest import make_docx, make_pptx, make_xlsx
+
+from notion_pdf_mcp.crawler import SCAN_VERSION
 
 FID3 = "33333333-3333-3333-3333-333333333333"
 FID4 = "44444444-4444-4444-4444-444444444444"
@@ -214,7 +217,7 @@ def office_setup(tmp_path):
 
 
 def test_office_files_indexed_and_unsupported_recorded(tmp_path):
-    n, store, idx, log = office_setup(tmp_path)
+    _n, store, idx, log = office_setup(tmp_path)
     st = idx.run(full=True)
     assert st.files_seen == 4 and st.files_indexed == 3
     hit = store.search("종래발명 대비 우수성")[0]
@@ -232,7 +235,7 @@ def test_office_files_indexed_and_unsupported_recorded(tmp_path):
 
 
 def test_invalid_office_file(tmp_path):
-    n, store, idx, _ = office_setup(tmp_path)
+    _n, store, idx, _ = office_setup(tmp_path)
     idx.http = make_range_http({FID3: b"\xd0\xcf\x11\xe0 DRM", FID4: b"", FID6: b"x"}, [])
     idx.run(full=True)
     assert store.file(FID3)["status"] == "invalid"
@@ -252,7 +255,7 @@ def test_unsupported_row_processed_once_format_becomes_supported(tmp_path, monke
 
 
 def test_old_scan_version_pages_rescanned_without_edit(tmp_path):
-    n, store, idx, log = office_setup(tmp_path)
+    _n, store, idx, _log = office_setup(tmp_path)
     idx.run(full=True)
     assert store.page("p1")["scan_version"] == SCAN_VERSION
     # 이전 버전 크롤러가 스캔한 상태를 흉내 낸다: 버전 0, Office 파일 기록 없음.
@@ -297,12 +300,12 @@ def test_migrates_previous_schema(tmp_path):
 # ---- 리뷰 반영 ----
 def later(hours):
     """지금부터 hours 시간 뒤를 돌려주는 시계(error 재시도 간격 확인용)."""
-    from datetime import datetime, timedelta, timezone
-    return lambda: datetime.now(timezone.utc) + timedelta(hours=hours)
+    from datetime import datetime, timedelta
+    return lambda: datetime.now(UTC) + timedelta(hours=hours)
 
 
 def test_transient_error_retried_on_unchanged_page(tmp_path):
-    n, store, idx, downloads = setup(tmp_path)
+    n, store, idx, _downloads = setup(tmp_path)
     good = idx.http
     idx.http = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
     idx.run(full=True)
@@ -320,7 +323,7 @@ def test_encrypted_pdf_is_permanent_invalid(tmp_path):
     doc = pymupdf.open()
     doc.new_page().insert_text((50, 72), "secret")
     enc = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="o", user_pw="u")
-    n, store, idx, downloads = setup(tmp_path)
+    _n, store, idx, downloads = setup(tmp_path)
     idx.http = make_http({FID1: enc, FID2: make_pdf(["견적서"])}, downloads)
     idx.run(full=True)
     assert store.file(FID1)["status"] == "invalid"
@@ -363,7 +366,7 @@ def test_kind_from_url_name_over_display_name():
 
 
 def test_incremental_run_retries_error_files_after_interval(tmp_path):
-    n, store, idx, downloads = setup(tmp_path)
+    _n, store, idx, _downloads = setup(tmp_path)
     good = idx.http
     idx.http = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
     idx.run(full=True)

@@ -58,9 +58,9 @@ def plist_path() -> Path:
 
 def _bootout(uid: int) -> None:
     """기존 작업을 내리고 실제로 사라질 때까지 기다린다(bootout 은 비동기라 바로 bootstrap 하면 실패한다)."""
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], capture_output=True)
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], capture_output=True, check=False)  # 등록되지 않았으면 실패한다
     for _ in range(30):
-        if subprocess.run(["launchctl", "print", f"gui/{uid}/{LABEL}"], capture_output=True).returncode != 0:
+        if subprocess.run(["launchctl", "print", f"gui/{uid}/{LABEL}"], capture_output=True, check=False).returncode != 0:
             return
         time.sleep(0.5)
 
@@ -97,7 +97,7 @@ class ScheduleError(RuntimeError):
 
 
 def _schtasks(*args: str, check: bool = True) -> None:
-    r = subprocess.run(["schtasks", *args], capture_output=True, text=True, errors="replace")
+    r = subprocess.run(["schtasks", *args], capture_output=True, text=True, errors="replace", check=False)
     if check and r.returncode != 0:
         raise ScheduleError(f"schtasks {args[0]} 실패: {(r.stderr or r.stdout).strip()}")
 

@@ -2,12 +2,12 @@ import io
 
 import httpx
 import pytest
+from conftest import make_docx, make_pptx, make_xlsx, make_zip
 
 from notion_pdf_mcp import office
 from notion_pdf_mcp.extract import InvalidFile, TooLarge, kind_of
 from notion_pdf_mcp.office import extract_office, has_text
 from notion_pdf_mcp.remote import RangeFile
-from conftest import make_docx, make_pptx, make_xlsx, make_zip
 
 
 def ex(data: bytes, kind: str):
@@ -236,7 +236,7 @@ def test_corrupt_part_is_invalid():
 
 
 def test_docx_main_part_from_root_rels():
-    from conftest import W, REL
+    from conftest import REL, W
     doc = f"<w:document {W}><w:body><w:p><w:r><w:t>다른 이름의 본문 파트에서 읽은 문장</w:t></w:r></w:p></w:body></w:document>"
     rel = (f'<Relationships {REL}><Relationship Id="rId1" Target="/word/document2.xml" '
            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/></Relationships>')

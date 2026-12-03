@@ -16,9 +16,9 @@ import logging
 import sys
 import time
 from collections.abc import Callable, Iterator
-from typing import IO
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from typing import IO, Self
 from urllib.parse import unquote, urlparse
 
 import httpx
@@ -71,7 +71,7 @@ class AlreadyRunning(RuntimeError):
 
 
 def _parse_ts(s: str) -> datetime:
-    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    return datetime.fromisoformat(s)
 
 
 def page_title(page: dict) -> str:
@@ -150,7 +150,7 @@ class Indexer:
         self.cfg = settings
         self.http = http or httpx.Client(timeout=120, follow_redirects=True)
         self.progress = progress or (lambda msg: log.info(msg))
-        self.clock = clock or (lambda: datetime.now(timezone.utc))  # error 재시도 간격 판단용
+        self.clock = clock or (lambda: datetime.now(UTC))  # error 재시도 간격 판단용
 
     # ---- 페이지 블록 스캔 ----
     def walk_blocks(self, block_id: str, page_id: str, failed: list[str] | None = None) -> Iterator[FileRef]:
@@ -274,7 +274,7 @@ class Indexer:
         if not self.s.begin_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name, ref.kind,
                                  self.excluded(ref.page_id), run):
             return True
-        save = lambda *a: self.s.save_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name,  # noqa: E731
+        save = lambda *a: self.s.save_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name,
                                            ref.kind, *a, run)
         try:
             sections, size, status, error = self._extract(ref)
@@ -378,7 +378,7 @@ class Indexer:
         if full is None:
             last_full = self.s.get_meta("last_full_ok")
             full = last_full is None or (
-                datetime.now(timezone.utc) - _parse_ts(last_full) > timedelta(days=self.cfg.full_days)) or (
+                datetime.now(UTC) - _parse_ts(last_full) > timedelta(days=self.cfg.full_days)) or (
                 self.s.get_meta("full_scan_version") != str(SCAN_VERSION))
         st.mode = "full" if full else "incremental"
         watermark = None
@@ -494,7 +494,7 @@ class RunLock:
         self.path = data_dir() / "index.lock"
         self.fh = None
 
-    def __enter__(self) -> "RunLock":
+    def __enter__(self) -> Self:
         # "w" 로 열면 Windows 에서 다른 프로세스가 잠근 파일을 자르려다 실패하므로 "a" 로 연다.
         self.fh = open(self.path, "a")
         if not _try_lock_retry(self.fh, 10, 0.1):

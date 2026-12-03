@@ -123,8 +123,9 @@ full_days = 7
 git clone https://github.com/sukwony/notion-pdf-mcp && cd notion-pdf-mcp
 uv sync
 uv run pytest
+uv run ruff check src tests
 ```
 
-clone한 환경에서 바로 쓰려면 위 명령 앞에 `uv run`을 붙입니다(예: `uv run notion-pdf schedule install`). 주기 실행에는 `schedule install`을 실행한 파이썬 환경이 등록되므로, `uv tool` 설치와 clone 환경을 바꿀 때는 `schedule install`을 다시 실행합니다. CI(GitHub Actions)는 macOS와 Windows에서 테스트를 실행합니다.
+clone한 환경에서 바로 쓰려면 위 명령 앞에 `uv run`을 붙입니다(예: `uv run notion-pdf schedule install`). 주기 실행에는 `schedule install`을 실행한 파이썬 환경이 등록되므로, `uv tool` 설치와 clone 환경을 바꿀 때는 `schedule install`을 다시 실행합니다. CI(GitHub Actions)는 macOS와 Windows에서 테스트를 실행하고, `ruff check`로 코드를 검사합니다. ruff 버전은 dev 의존성으로 고정되어 있습니다.
 
 테스트는 합성 데이터와 테스트에서 생성한 PDF·Office 파일만 사용합니다. 실제 Notion 응답이나 첨부 파일을 저장소에 넣지 마세요.

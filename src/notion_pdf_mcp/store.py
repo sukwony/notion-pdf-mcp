@@ -15,7 +15,7 @@ import time
 import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 # 처리 상태(GLOSSARY.md). files.status 에 저장하는 값이다.
@@ -142,7 +142,7 @@ def now_iso() -> str:
 
 
 def _iso(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @dataclass
@@ -273,10 +273,11 @@ class Store:
     def claim_error_retry_pages(self, now: datetime | None = None) -> Iterator[str]:
         """일시적 오류(error) 파일이 있고 마지막 시도 후 ERROR_RETRY_HOURS 가 지난 페이지 id 를 하나씩 돌려준다.
 
-        돌려주기 직전에 그 페이지 error 파일의 시도 시각을 기록한다(now 에 호출 후 지난 시간을 더한 시각). 그래서 페이지를 다시 스캔하지 못해도
-        (삭제·휴지통 등) ERROR_RETRY_HOURS 뒤에만 다시 돌려주고, 실행이 중간에 끝나면 남은 페이지는 다음 실행에서 돌려준다.
+        돌려주기 직전에 그 페이지 error 파일의 시도 시각을 기록한다(now 에 호출 후 지난 시간을 더한 시각).
+        그래서 페이지를 다시 스캔하지 못해도(삭제·휴지통 등) ERROR_RETRY_HOURS 뒤에만 다시 돌려주고,
+        실행이 중간에 끝나면 남은 페이지는 다음 실행에서 돌려준다.
         """
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         cutoff = _iso(now - timedelta(hours=ERROR_RETRY_HOURS))
         pids = [r[0] for r in self.db.execute(
             "SELECT DISTINCT page_id FROM files WHERE status=? AND indexed_at < ?", (ERROR, cutoff))]
@@ -397,7 +398,7 @@ class Store:
         ).fetchall()
 
     def status(self) -> dict:
-        q = lambda s: self.db.execute(s).fetchall()  # noqa: E731
+        q = lambda s: self.db.execute(s).fetchall()
         by_kind: dict[str, dict[str, int]] = {}
         for kind, status, n in q("SELECT kind, status, count(*) FROM files WHERE kind IS NOT NULL "
                                  "GROUP BY kind, status"):

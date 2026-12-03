@@ -22,4 +22,17 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "ruff==0.17.6",
 ]
+
+[tool.ruff]
+line-length = 140
+target-version = "py312"
+
+[tool.ruff.lint]
+# 기본 규칙(ruff 버전은 dev 의존성으로 고정한다)에 import 정렬, Python 3.12 문법, 줄 길이를 추가한다.
+extend-select = ["I", "UP", "E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# MCP 도구 설명과 instructions 는 클라이언트에 그대로 전달되는 문장이라 줄을 나누지 않는다.
+"src/notion_pdf_mcp/server.py" = ["E501"]
