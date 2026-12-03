@@ -5,20 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
-import plistlib
-import subprocess
 import sys
-from pathlib import Path
+import time
 
-from .config import db_path, load_settings, log_path
-
-LABEL = "local.notion-pdf-mcp.index"
+from .config import RETRY_MINUTES, db_path, load_settings, log_path
 
 
 def _setup_logging(verbose: bool) -> None:
-    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
-    handlers.append(logging.FileHandler(log_path(), encoding="utf-8"))
+    handlers: list[logging.Handler] = [logging.FileHandler(log_path(), encoding="utf-8")]
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", handlers=handlers)
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -26,7 +22,7 @@ def _setup_logging(verbose: bool) -> None:
 
 def cmd_auth(args: argparse.Namespace) -> int:
     from .notion import Notion
-    from .secrets import store_token
+    from .secrets import STORE_NAME, store_token
 
     if sys.stdin.isatty():
         import getpass
@@ -37,22 +33,33 @@ def cmd_auth(args: argparse.Namespace) -> int:
     token = token.strip()
     me = Notion(token).me()  # 저장 전에 토큰이 유효한지 확인
     store_token(token)
-    print(f"토큰을 키체인에 저장했습니다. (이름: {me.get('name')}, 유형: {me.get('type')})")
+    print(f"토큰을 {STORE_NAME}에 저장했습니다. (이름: {me.get('name')}, 유형: {me.get('type')})")
     return 0
 
 
 def cmd_index(args: argparse.Namespace) -> int:
+    _setup_logging(args.verbose)
+    log = logging.getLogger("notion_pdf_mcp")
+    while True:
+        try:
+            return _index_once(args, log)
+        except Exception:
+            if not args.retry:
+                raise
+            log.exception("색인이 실패했습니다. %d분 뒤 다시 실행합니다.", RETRY_MINUTES)
+            time.sleep(RETRY_MINUTES * 60)
+
+
+def _index_once(args: argparse.Namespace, log: logging.Logger) -> int:
     from .crawler import AlreadyRunning, Indexer, RunLock
     from .notion import Notion
     from .secrets import load_token
     from .store import Store
 
-    _setup_logging(args.verbose)
-    log = logging.getLogger("notion_pdf_mcp")
     try:
         with RunLock():
             token = load_token()
-            log.info("키체인에서 토큰을 읽었습니다.")
+            log.info("저장된 토큰을 읽었습니다.")
             idx = Indexer(Notion(token), Store(db_path()), load_settings())
             full = True if args.full else (False if args.incremental else None)
             st = idx.run(full=full, rescan=args.rescan)
@@ -87,51 +94,18 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def plist_path() -> Path:
-    return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
-
-
-def _bootout(uid: int) -> None:
-    """기존 작업을 내리고 실제로 사라질 때까지 기다린다(bootout 은 비동기라 바로 bootstrap 하면 실패한다)."""
-    import time
-
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], capture_output=True)
-    for _ in range(30):
-        if subprocess.run(["launchctl", "print", f"gui/{uid}/{LABEL}"], capture_output=True).returncode != 0:
-            return
-        time.sleep(0.5)
-
-
 def cmd_schedule(args: argparse.Namespace) -> int:
+    from . import schedule
+
     settings = load_settings()
-    p = plist_path()
-    uid = os.getuid()
     if args.action == "install":
-        # launchd 는 PATH 가 최소한이므로 가상환경의 파이썬을 절대 경로로 지정한다.
-        plist = {
-            "Label": LABEL,
-            "ProgramArguments": [sys.executable, "-m", "notion_pdf_mcp.cli", "index"],
-            "StartInterval": settings.incremental_hours * 3600,
-            "RunAtLoad": True,
-            # 실패(네트워크 끊김 등)로 끝나면 10분 뒤 다시 실행한다. 정상 종료면 다음 주기를 기다린다.
-            "KeepAlive": {"SuccessfulExit": False},
-            "ThrottleInterval": 600,
-            "ProcessType": "Background",
-            "LowPriorityIO": True,
-            "StandardOutPath": str(log_path().with_name("launchd.out.log")),
-            "StandardErrorPath": str(log_path().with_name("launchd.err.log")),
-        }
-        p.parent.mkdir(parents=True, exist_ok=True)
-        _bootout(uid)
-        p.write_bytes(plistlib.dumps(plist))
-        subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(p)], check=True)
-        print(f"등록했습니다: {p} ({settings.incremental_hours}시간마다, 전체 색인은 {settings.full_days}일마다 자동)")
+        where = schedule.install(settings)
+        print(f"등록했습니다: {where} ({settings.incremental_hours}시간마다, 전체 색인은 {settings.full_days}일마다 자동)")
     elif args.action == "uninstall":
-        _bootout(uid)
-        p.unlink(missing_ok=True)
+        schedule.uninstall()
         print("해제했습니다.")
     elif args.action == "run":
-        subprocess.run(["launchctl", "kickstart", f"gui/{uid}/{LABEL}"], check=True)
+        schedule.run_now()
         print("실행을 요청했습니다. 진행 상황은 index.log 를 확인하세요.")
     return 0
 
@@ -140,7 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="notion-pdf", description="Notion PDF 본문 색인·검색")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    a = sub.add_parser("auth", help="Notion PAT 를 키체인에 저장 (stdin 또는 프롬프트로 입력)")
+    a = sub.add_parser("auth", help="Notion PAT 를 키체인(Windows: 자격 증명 관리자)에 저장 (stdin 또는 프롬프트로 입력)")
     a.set_defaults(func=cmd_auth)
 
     i = sub.add_parser("index", help="색인 실행 (기본: 마지막 전체 색인 후 일정 기간이 지났으면 전체, 아니면 증분)")
@@ -149,6 +123,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--incremental", action="store_true", help="증분 색인")
     i.add_argument("--rescan", action="store_true", help="수정되지 않은 페이지도 다시 스캔(제외 목록 변경 후 사용)")
     i.add_argument("-v", "--verbose", action="store_true")
+    # Windows 작업 스케줄러 전용: 실패하면 RETRY_MINUTES 뒤 다시 실행한다(launchd KeepAlive 와 같은 동작).
+    i.add_argument("--retry", action="store_true", help=argparse.SUPPRESS)
     i.set_defaults(func=cmd_index)
 
     s = sub.add_parser("search", help="색인 검색")
@@ -164,13 +140,27 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("status", help="색인 상태")
     st.set_defaults(func=cmd_status)
 
-    sc = sub.add_parser("schedule", help="launchd 주기 실행 관리")
+    sc = sub.add_parser("schedule", help="주기 실행 관리 (macOS: launchd, Windows: 작업 스케줄러)")
     sc.add_argument("action", choices=["install", "uninstall", "run"])
     sc.set_defaults(func=cmd_schedule)
     return p
 
 
+def _ensure_streams() -> None:
+    """pythonw.exe(작업 스케줄러)로 실행하면 stdout/stderr 가 None 이므로 파일로 보낸다."""
+    if sys.stdout is None or sys.stderr is None:
+        f = open(log_path().with_name("task.out.log"), "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stdout or f
+        sys.stderr = sys.stderr or f
+    if sys.platform == "win32":
+        # 출력을 파이프·파일로 보내면 로캘 코드 페이지(cp949 등)를 쓰므로 표현할 수 없는 PDF 문자에서 실패하지 않게 한다.
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_streams()
     args = build_parser().parse_args(argv)
     return args.func(args)
 

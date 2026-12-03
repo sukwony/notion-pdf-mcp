@@ -10,10 +10,11 @@
 
 from __future__ import annotations
 
-import fcntl
 import logging
+import sys
 import time
 from collections.abc import Callable, Iterator
+from typing import IO
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote, urlparse
@@ -368,14 +369,44 @@ class Indexer:
         return st
 
 
+def _try_lock(fh: IO[str]) -> bool:
+    """비차단 배타 잠금. 다른 프로세스가 쥐고 있으면 False. 프로세스가 끝나면 OS 가 잠금을 풀어 준다."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        fh.seek(0)
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _unlock(fh: IO[str]) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def is_running() -> bool:
     """색인 프로세스가 잠금을 쥐고 있는지 확인한다(프로세스가 강제 종료되어도 정확하다)."""
     with open(data_dir() / "index.lock", "a") as fh:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not _try_lock(fh):
             return True
-        fcntl.flock(fh, fcntl.LOCK_UN)
+        _unlock(fh)
         return False
 
 
@@ -385,15 +416,14 @@ class RunLock:
         self.fh = None
 
     def __enter__(self) -> "RunLock":
-        self.fh = open(self.path, "w")
-        try:
-            fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        # "w" 로 열면 Windows 에서 다른 프로세스가 잠근 파일을 자르려다 실패하므로 "a" 로 연다.
+        self.fh = open(self.path, "a")
+        if not _try_lock(self.fh):
             self.fh.close()
             raise AlreadyRunning("다른 색인 작업이 실행 중입니다.")
         return self
 
     def __exit__(self, *exc: object) -> None:
         if self.fh:
-            fcntl.flock(self.fh, fcntl.LOCK_UN)
+            _unlock(self.fh)
             self.fh.close()

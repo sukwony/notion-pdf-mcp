@@ -3,30 +3,66 @@
 Notion 검색은 첨부된 PDF의 **파일 이름만** 찾고 본문은 찾지 못합니다. 이 도구는 내가 접근할 수 있는 Notion 페이지의 PDF를 주기적으로 로컬에 색인하고, MCP 서버로 검색 결과를 제공합니다.
 
 - 색인 대상: 페이지 본문의 파일/PDF 블록(토글·목록 안에 중첩된 것 포함), 데이터베이스 "파일과 미디어" 속성에 **Notion으로 업로드한** PDF. 외부 링크 PDF와 텍스트 레이어가 없는 스캔본(OCR)은 제외합니다.
-- 저장: 추출한 텍스트만 `~/Library/Application Support/notion-pdf-mcp/index.db`(SQLite)에 저장하고, 원본 PDF는 저장하지 않습니다. 외부 전송은 Notion API 호출뿐입니다.
+- 저장: 추출한 텍스트만 데이터 폴더의 `index.db`(SQLite)에 저장하고, 원본 PDF는 저장하지 않습니다. 외부 전송은 Notion API 호출뿐입니다.
+  - 데이터 폴더: macOS `~/Library/Application Support/notion-pdf-mcp`, Windows `%LOCALAPPDATA%\notion-pdf-mcp`
 - 검색: SQLite FTS5 trigram 키워드 검색. PDF 추출기마다 한국어 띄어쓰기가 다르게 복원되므로 **공백을 무시하고** 비교합니다. 3글자 미만 단어는 LIKE로 처리합니다.
 
 ## 설치
 
-```sh
-uv sync
-# Notion developer portal 에서 만든 Personal Access Token 을 클립보드에 복사한 뒤
-pbpaste | uv run notion-pdf auth          # 유효성 확인 후 macOS 키체인에 저장
-uv run notion-pdf schedule install        # launchd 등록(바로 첫 색인 시작)
-```
+macOS와 Windows를 지원합니다. 저장소가 비공개이므로 GitHub 저장소 읽기 권한이 필요하고, git이 GitHub에 로그인된 상태여야 합니다(macOS: `gh auth setup-git`, Windows: Git for Windows가 첫 접근 때 브라우저 로그인 창을 표시합니다).
 
-MCP 클라이언트 등록:
+### 1. uv·git 설치
 
 ```sh
-# Claude Code
-claude mcp add --scope user notion-pdf -- "$PWD/.venv/bin/notion-pdf-mcp"
+brew install uv                                  # macOS (git 은 Xcode Command Line Tools 에 포함)
+winget install astral-sh.uv; winget install Git.Git   # Windows PowerShell, 설치 후 터미널을 다시 엽니다
 ```
 
-Claude Desktop: `~/Library/Application Support/Claude/claude_desktop_config.json` 의 `mcpServers` 에 추가하고 앱을 재시작합니다.
+### 2. 도구 설치
+
+```sh
+uv tool install git+https://github.com/sukwony/notion-pdf-mcp
+```
+
+`notion-pdf`, `notion-pdf-mcp` 명령이 PATH에 등록됩니다. uv가 PATH에 없다고 경고하면 `uv tool update-shell`을 실행하고 터미널을 다시 엽니다. 파이썬이 없으면 uv가 자동으로 내려받습니다. 업데이트는 `uv tool upgrade notion-pdf-mcp`로 진행합니다.
+
+### 3. Notion 토큰 등록
+
+Notion developer portal에서 Personal Access Token을 만든 뒤 아래 명령을 실행하고 토큰을 붙여 넣습니다(입력 내용은 화면에 표시되지 않습니다). 토큰이 유효한지 확인한 뒤 macOS는 키체인, Windows는 자격 증명 관리자에 저장합니다.
+
+```sh
+notion-pdf auth
+```
+
+클립보드에서 바로 넘길 수도 있습니다: macOS `pbpaste | notion-pdf auth`, Windows PowerShell `Get-Clipboard | notion-pdf auth`
+
+### 4. 주기 색인 등록
+
+```sh
+notion-pdf schedule install
+```
+
+macOS는 launchd, Windows는 작업 스케줄러(`notion-pdf-mcp-index`, 관리자 권한 불필요)에 등록하고 바로 첫 색인을 시작합니다.
+
+**첫 색인은 오래 걸립니다.** Notion API 요청 제한(초당 약 3회) 때문에 접근 가능한 페이지가 수십만 개이면 며칠이 걸리고, PC가 켜져 있고 잠자기 상태가 아닐 때만 진행됩니다. 중간에 PC를 꺼도 다음 실행 때 이미 처리한 페이지와 파일은 건너뜁니다. 필요 없는 큰 영역은 [설정](#설정-선택)의 `exclude_page_ids`로 제외하면 시간을 줄일 수 있습니다. 진행 상황은 `notion-pdf status`로 확인합니다.
+
+### 5. MCP 클라이언트 등록
+
+```sh
+# Claude Code (macOS·Windows 공통)
+claude mcp add --scope user notion-pdf -- notion-pdf-mcp
+```
+
+Claude Desktop: 설정 파일의 `mcpServers`에 추가하고 앱을 재시작합니다. 실행 파일의 절대 경로는 macOS `which notion-pdf-mcp`, Windows `where.exe notion-pdf-mcp`로 확인합니다.
+
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
 
 ```json
-"notion-pdf": { "command": "/절대/경로/notion-pdf-mcp/.venv/bin/notion-pdf-mcp", "args": [] }
+"notion-pdf": { "command": "/절대/경로/notion-pdf-mcp", "args": [] }
 ```
+
+Windows 경로는 JSON에서 역슬래시를 두 번 씁니다(예: `"C:\\Users\\me\\.local\\bin\\notion-pdf-mcp.exe"`).
 
 ## MCP 도구
 
@@ -41,7 +77,7 @@ Claude Desktop: `~/Library/Application Support/Claude/claude_desktop_config.json
 
 ## 색인 주기
 
-- launchd 가 3시간마다 `notion-pdf index` 를 실행합니다(잠자기 중이었다면 깨어난 뒤 실행).
+- launchd(macOS) 또는 작업 스케줄러(Windows)가 3시간마다 `notion-pdf index` 를 실행합니다(잠자기 중이었다면 깨어난 뒤 실행). 실패하면 10분 뒤 다시 실행합니다.
 - 마지막 전체 색인 후 7일이 지났으면 전체 색인, 아니면 증분 색인을 실행합니다.
   - 증분: 최근 수정 순으로 페이지 목록을 받다가 지난 실행 시각(1시간 여유)보다 오래된 페이지가 나오면 멈춥니다.
   - 전체: 모든 페이지 목록을 받고, 목록에 없는 페이지(삭제·권한 상실)의 PDF를 색인에서 지웁니다.
@@ -51,18 +87,18 @@ Claude Desktop: `~/Library/Application Support/Claude/claude_desktop_config.json
 ## CLI
 
 ```sh
-uv run notion-pdf index [--full|--incremental] [--rescan] [-v]
-uv run notion-pdf search 대출 운영규정
-uv run notion-pdf read <file_id> 2-4
-uv run notion-pdf status
-uv run notion-pdf schedule install|uninstall|run
+notion-pdf index [--full|--incremental] [--rescan] [-v]
+notion-pdf search 대출 운영규정
+notion-pdf read <file_id> 2-4
+notion-pdf status
+notion-pdf schedule install|uninstall|run
 ```
 
-로그: `~/Library/Application Support/notion-pdf-mcp/index.log`
+로그: 데이터 폴더의 `index.log`
 
 ## 설정 (선택)
 
-`~/Library/Application Support/notion-pdf-mcp/config.toml`
+데이터 폴더의 `config.toml`(UTF-8)
 
 ```toml
 exclude_page_ids = ["https://www.notion.so/...페이지-URL", "0123456789abcdef0123456789abcdef"]  # 하위 페이지 포함 제외
@@ -76,7 +112,11 @@ full_days = 7
 ## 개발
 
 ```sh
+git clone https://github.com/sukwony/notion-pdf-mcp && cd notion-pdf-mcp
+uv sync
 uv run pytest
 ```
+
+clone한 환경에서 바로 쓰려면 위 명령 앞에 `uv run`을 붙입니다(예: `uv run notion-pdf schedule install`). 주기 실행에는 `schedule install`을 실행한 파이썬 환경이 등록되므로, `uv tool` 설치와 clone 환경을 바꿀 때는 `schedule install`을 다시 실행합니다. CI(GitHub Actions)는 macOS와 Windows에서 테스트를 실행합니다.
 
 테스트는 합성 데이터와 생성한 PDF만 사용합니다. 실제 Notion 응답이나 PDF를 저장소에 넣지 마세요.

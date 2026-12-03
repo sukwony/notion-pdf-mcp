@@ -76,6 +76,17 @@ def index_status() -> dict:
 def start_reindex(full: bool = False) -> str:
     """색인을 백그라운드 프로세스로 시작하고 바로 반환한다(잠금으로 중복 실행 방지)."""
     cmd = [sys.executable, "-m", "notion_pdf_mcp.cli", "index"] + (["--full"] if full else ["--incremental"])
-    with open(log_path().with_name("reindex.out.log"), "a") as out:
-        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+    with open(log_path().with_name("reindex.out.log"), "a", encoding="utf-8") as out:
+        kw = {"stdin": subprocess.DEVNULL, "stdout": out, "stderr": out}
+        if sys.platform != "win32":
+            subprocess.Popen(cmd, start_new_session=True, **kw)
+        else:
+            # MCP 클라이언트가 종료되어도 색인이 계속되도록 콘솔 없이 분리해서 실행한다.
+            # 클라이언트가 Job Object 로 하위 프로세스를 묶으면 함께 종료되므로 Job 에서도 분리한다.
+            # Job 이 분리를 허용하지 않으면 생성이 실패하므로 그때는 분리 없이 실행한다.
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            try:
+                subprocess.Popen(cmd, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **kw)
+            except OSError:
+                subprocess.Popen(cmd, creationflags=flags, **kw)
     return "색인을 백그라운드에서 시작했습니다. 진행 상황은 index_status 로 확인하세요(이미 실행 중이면 이번 요청은 무시됩니다)."
