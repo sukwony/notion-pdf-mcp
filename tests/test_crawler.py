@@ -292,3 +292,95 @@ def test_migrates_previous_schema(tmp_path):
     assert s.file("f1")["kind"] == "pdf" and s.file("f2")["status"] == "invalid"
     assert s.search("이전 버전")[0].section_label == "1쪽"
     Store(path)  # 두 번 열어도 문제없다
+
+
+# ---- 리뷰 반영 ----
+def test_transient_error_retried_on_unchanged_page(tmp_path):
+    n, store, idx, downloads = setup(tmp_path)
+    good = idx.http
+    idx.http = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
+    idx.run(full=True)
+    assert store.file(FID1)["status"] == "error"
+    idx.http = good
+    idx.run(full=True)  # 페이지는 바뀌지 않았지만 일시적 오류가 있었으므로 다시 스캔한다
+    assert store.file(FID1)["status"] == "ok" and store.search("계약서 본문")
+    calls = n.calls
+    idx.run(full=True)
+    assert n.calls - calls == 1  # 성공한 뒤에는 다시 스캔하지 않는다
+
+
+def test_encrypted_pdf_is_permanent_invalid(tmp_path):
+    import pymupdf
+    doc = pymupdf.open()
+    doc.new_page().insert_text((50, 72), "secret")
+    enc = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="o", user_pw="u")
+    n, store, idx, downloads = setup(tmp_path)
+    idx.http = make_http({FID1: enc, FID2: make_pdf(["견적서"])}, downloads)
+    idx.run(full=True)
+    assert store.file(FID1)["status"] == "invalid"
+    before = len(downloads)
+    idx.run(full=True)
+    assert len(downloads) == before
+
+
+def test_progress_saved_while_skipping_and_done_only_on_success(tmp_path):
+    import json
+    n, store, idx, _ = setup(tmp_path)
+    n.pages = [page(f"q{i}", "2026-01-01T00:00:00.000Z") for i in range(30)]
+    idx.run(full=True)
+    seen = []
+    real = store.set_meta
+
+    def spy(k, v):
+        if k == "progress":
+            seen.append(json.loads(v))
+        real(k, v)
+    store.set_meta = spy
+    idx.run(full=True)  # 모두 바뀌지 않은 페이지
+    assert any(p["pages_listed"] == 25 and not p["done"] for p in seen)
+    assert seen[-1]["done"] is True
+
+    def boom(newest_first=True):
+        yield n.pages[0]
+        raise RuntimeError("목록 조회 실패")
+    n.search_pages = boom
+    with pytest.raises(RuntimeError):
+        idx.run(full=True)
+    assert seen[-1]["done"] is False
+
+
+def test_kind_from_url_name_over_display_name():
+    from notion_pdf_mcp.crawler import attachment_in_block
+    ref = attachment_in_block(file_block("b", FID1, "x.docx") | {
+        "file": {"type": "file", "name": "x.docx", "file": {"url": s3(FID1, "real.pdf")}}}, "p")
+    assert ref.kind == "pdf"
+
+
+def test_incremental_run_retries_error_files_after_interval(tmp_path):
+    from notion_pdf_mcp import crawler
+    n, store, idx, downloads = setup(tmp_path)
+    good = idx.http
+    idx.http = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
+    idx.run(full=True)
+    assert store.file(FID1)["status"] == "error"
+    idx.http = good
+    idx.run(full=False)  # 마지막 시도 직후에는 다시 받지 않는다
+    assert store.file(FID1)["status"] == "error"
+    store.db.execute("UPDATE files SET indexed_at='2000-01-01T00:00:00Z' WHERE status='error'")
+    st = idx.run(full=False)
+    assert st.mode == "incremental" and store.file(FID1)["status"] == "ok"
+    assert store.search("계약서 본문")
+
+
+def test_error_retry_of_deleted_page_waits_for_interval(tmp_path):
+    n, store, idx, _ = setup(tmp_path)
+    good = idx.http
+    idx.http = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
+    idx.run(full=True)
+    idx.http = good
+    n.pages = n.pages[1:]  # p1 삭제
+    store.db.execute("UPDATE files SET indexed_at='2000-01-01T00:00:00Z' WHERE status='error'")
+    assert idx.run(full=False).errors  # 한 번 시도한다
+    assert not idx.run(full=False).errors  # 12시간 안에는 다시 시도하지 않는다
+    idx.run(full=True)
+    assert store.file(FID1) is None  # 전체 색인에서 정리된다

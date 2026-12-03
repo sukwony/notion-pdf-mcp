@@ -64,3 +64,26 @@ def test_office_sections_keep_lines_and_labels(tmp_path):
     assert "--- [1] 시트 원가 1–2행 ---\n[원가]\n항목\t설명 여러 칸\n" in out
     assert "--- [2] 시트 인건비 ---" in out and "다음 구간" not in out
     assert service.search_files("등급")["results"][0]["section_label"] == "시트 인건비"
+
+
+def test_parse_sections_formats():
+    import pytest
+
+    from notion_pdf_mcp.service import parse_sections
+
+    assert parse_sections("3") == (3, 3)
+    assert parse_sections(" 2 - 5 ") == (2, 5)
+    assert parse_sections("") == (1, 1)
+    assert parse_sections("1-1000") == (1, 10)
+    for bad in ("0", "5-2", "2-", "-3", "1,3", "abc", "슬라이드 5", "2-5-7"):
+        with pytest.raises(ValueError, match="형식"):
+            parse_sections(bad)
+
+
+def test_parse_sections_rejects_huge_numbers():
+    import pytest
+
+    from notion_pdf_mcp.service import parse_sections
+
+    with pytest.raises(ValueError):
+        parse_sections("99999999999999999999")

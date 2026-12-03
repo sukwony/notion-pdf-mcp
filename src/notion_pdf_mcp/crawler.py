@@ -39,6 +39,7 @@ WATERMARK_MARGIN = timedelta(hours=1)
 # 1: 모든 첨부 파일 기록, Office 파일 색인
 SCAN_VERSION = 1
 # 이 상태의 파일은 다시 처리하지 않는다(unsupported 는 형식이 색인 대상이 되면 다시 처리).
+ERROR_RETRY_HOURS = 12  # 일시적 오류(error) 파일을 다시 시도하는 최소 간격
 DONE_STATUSES = ("ok", "no_text", "too_large", "invalid", "unsupported")
 
 
@@ -122,12 +123,12 @@ def attachment_in_block(b: dict, page_id: str) -> FileRef | None:
     fid = file_id_from_url(url)
     if not fid:
         return None
-    kind = "pdf" if t == "pdf" else kind_of(name, name_from_url(url))
+    kind = "pdf" if t == "pdf" else kind_of(name_from_url(url), name)
     return FileRef(fid, name, url, page_id, kind=kind, block_id=b["id"])
 
 
 def attachments_in_properties(page: dict) -> list[FileRef]:
-    """"파일과 미디어" 속성의 첨부 파일. 표시 이름은 바꿀 수 있으므로 형식은 URL 의 파일 이름으로도 확인한다."""
+    """"파일과 미디어" 속성의 첨부 파일. 표시 이름은 바꿀 수 있으므로 형식은 URL 의 파일 이름을 우선한다."""
     out = []
     for pname, prop in (page.get("properties") or {}).items():
         if prop.get("type") != "files":
@@ -139,7 +140,7 @@ def attachments_in_properties(page: dict) -> list[FileRef]:
             name = f.get("name") or name_from_url(url)
             fid = file_id_from_url(url)
             if fid:
-                out.append(FileRef(fid, name, url, page["id"], kind=kind_of(name, name_from_url(url)), prop=pname))
+                out.append(FileRef(fid, name, url, page["id"], kind=kind_of(name_from_url(url), name), prop=pname))
     return out
 
 
@@ -256,7 +257,8 @@ class Indexer:
         return [(s.label, s.text) for s in sections], f.size, ("ok" if ok else "no_text"), \
             (None if ok else "추출한 텍스트가 거의 없음")
 
-    def process_file(self, ref: FileRef, run: int, st: RunStats) -> None:
+    def process_file(self, ref: FileRef, run: int, st: RunStats) -> bool:
+        """파일 하나를 처리한다. 일시적 오류(error)로 끝나면 False."""
         st.files_seen += 1
         old = self.s.file(ref.file_id)
         excluded = self.excluded(ref.page_id)
@@ -265,13 +267,13 @@ class Indexer:
         if old is not None and not excluded and old["status"] in DONE_STATUSES \
                 and not (old["status"] == "unsupported" and ref.kind):
             self.s.touch_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name, run)
-            return
+            return True
         if excluded:
             save(None, "excluded", None, None)
-            return
+            return True
         if ref.kind is None:
             save(None, "unsupported", None, None)
-            return
+            return True
         try:
             sections, size, status, error = self._extract(ref)
             save(size, status, error, sections)
@@ -288,6 +290,8 @@ class Indexer:
             st.file_errors += 1
             save(None, "error", f"{type(e).__name__}: {e}"[:500], None)
             log.warning("파일 처리 실패 %s: %s", ref.name, e)
+            return False
+        return True
 
     def scan_page(self, page: dict, run: int, st: RunStats) -> None:
         pid = page["id"]
@@ -296,19 +300,57 @@ class Indexer:
         refs += list(self.walk_blocks(pid, pid))
         st.pages_scanned += 1
         current = set()
+        all_ok = True
         for ref in refs:
             if ref.file_id in current:
                 continue
             current.add(ref.file_id)
-            self.process_file(ref, run, st)
+            all_ok &= self.process_file(ref, run, st)
         # 페이지에서 빠진 첨부 파일은 바로 삭제한다(페이지 스캔은 완전하므로 안전).
         for fid in self.s.files_of_page(pid):
             if fid not in current:
                 self.s.delete_file(fid)
-        self.s.mark_scanned(pid, page.get("last_edited_time", ""), SCAN_VERSION)
+        # 일시적 오류로 끝난 파일이 있으면 스캔 완료로 기록하지 않는다. 전체 색인은 이 페이지를 다시 스캔하고,
+        # 증분 색인은 _retry_error_pages 에서 다시 시도한다.
+        if all_ok:
+            self.s.mark_scanned(pid, page.get("last_edited_time", ""), SCAN_VERSION)
         took = time.time() - t0
         if took > 30:
             log.info("오래 걸린 페이지 %s: %.0f초, API 호출 %d회", pid, took, self.n.calls - c0)
+
+    def _scan_keeping_files_on_error(self, page: dict, run: int, st: RunStats) -> None:
+        pid = page["id"]
+        try:
+            self.scan_page(page, run, st)
+        except NotionError as e:
+            if e.status in (401,):
+                raise
+            # 404 등: 스캔 도중 권한·삭제가 바뀐 페이지. 기존 파일을 유지하고 다음 실행에 다시 본다.
+            self.s.db.execute("UPDATE files SET seen_run=? WHERE page_id=?", (run, pid))
+            st.errors.append(f"page {pid}: {e}")
+
+    def _retry_error_pages(self, run: int, st: RunStats) -> None:
+        """일시적 오류(error)로 끝난 파일이 있는 페이지를 다시 스캔한다.
+
+        증분 색인은 최근 수정된 페이지까지만 보므로, 바뀌지 않은 페이지의 오류 파일은 여기서 다시 시도한다.
+        같은 오류가 반복되는 파일을 매번 내려받지 않도록 마지막 시도 후 ERROR_RETRY_HOURS 가 지난 것만 본다.
+        """
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=ERROR_RETRY_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pids = [r[0] for r in self.s.db.execute(
+            "SELECT DISTINCT page_id FROM files WHERE status='error' AND indexed_at < ?", (cutoff,))]
+        for pid in pids:
+            # 시도 시각을 먼저 기록한다. 페이지가 삭제됐거나(404) 휴지통에 있어도 ERROR_RETRY_HOURS 뒤에만 다시 본다
+            # (그런 페이지의 파일은 다음 전체 색인에서 정리된다).
+            self.s.db.execute("UPDATE files SET indexed_at=? WHERE page_id=? AND status='error'", (now_iso(), pid))
+            try:
+                page = self.n.page(pid)
+            except NotionError as e:
+                if e.status in (401,):
+                    raise
+                st.errors.append(f"page {pid}: {e}")
+                continue
+            if not (page.get("in_trash") or page.get("archived")):
+                self._scan_keeping_files_on_error(page, run, st)
 
     def _save_progress(self, st: RunStats, started: float, position: str | None, done: bool = False) -> None:
         import json
@@ -348,6 +390,7 @@ class Indexer:
         self.s.set_meta("last_run_start", start_iso)
         self.s.set_meta("last_run_mode", st.mode)
         self.progress(f"{st.mode} 색인 시작")
+        completed = False
         try:
             for page in self.n.search_pages(newest_first=True):
                 edited = page.get("last_edited_time", "")
@@ -364,19 +407,15 @@ class Indexer:
                         and prev["scan_version"] >= SCAN_VERSION):
                     # 바뀌지 않은 페이지: 파일만 "보았음"으로 표시한다.
                     self.s.db.execute("UPDATE files SET seen_run=? WHERE page_id=?", (run, pid))
-                    continue
-                try:
-                    self.scan_page(page, run, st)
-                except NotionError as e:
-                    if e.status in (401,):
-                        raise
-                    # 404 등: 스캔 도중 권한·삭제가 바뀐 페이지. 기존 파일을 유지하고 다음 실행에 다시 본다.
-                    self.s.db.execute("UPDATE files SET seen_run=? WHERE page_id=?", (run, pid))
-                    st.errors.append(f"page {pid}: {e}")
+                else:
+                    self._scan_keeping_files_on_error(page, run, st)
+                # 건너뛴 페이지도 진행 상황에 포함한다(재개한 실행이 오래 건너뛰는 동안 index_status 가 멈춰 보이지 않도록).
                 if st.pages_listed % 25 == 0:
                     self._save_progress(st, started, edited)
                 if st.pages_listed % 200 == 0:
                     self.progress(f"페이지 {st.pages_listed}개 확인, 첨부 파일 {st.files_seen}개 발견")
+            if not full:
+                self._retry_error_pages(run, st)
             # 페이지 단위 오류(404 등)는 해당 파일을 유지한 채 진행했으므로 정리해도 안전하다.
             if full:
                 self.s.set_meta("pages_total_last_full", str(st.pages_listed))
@@ -385,6 +424,7 @@ class Indexer:
                 self.s.set_meta("full_scan_version", str(SCAN_VERSION))
             self.s.set_meta("last_ok_start", start_iso)
             self.s.set_meta("last_error", None if not st.errors else "; ".join(st.errors[:5]))
+            completed = True
         except Exception as e:
             self.s.set_meta("last_error", f"{now_iso()} {type(e).__name__}: {e}"[:1000])
             raise
@@ -392,7 +432,7 @@ class Indexer:
             st.api_calls = self.n.calls
             st.seconds = round(time.time() - started, 1)
             self.s.set_meta("last_run_end", now_iso())
-            self._save_progress(st, started, None, done=True)
+            self._save_progress(st, started, None, done=completed)
             self.s.set_meta("last_run_stats", str({k: v for k, v in st.__dict__.items() if k != "errors"}))
         self.progress(f"{st.mode} 색인 완료: {st.__dict__}")
         return st

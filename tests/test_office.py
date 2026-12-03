@@ -193,3 +193,93 @@ def test_range_prefetch_handles_scattered_parts():
     clusters = len([n for n in parts if n.startswith("ppt/media/pad")]) + 1
     assert f.requests <= clusters + 3, log  # 파트마다 요청하지 않고 가까운 파트끼리 합쳐서 받는다
     assert f.transferred < len(data) // 10
+
+
+# ---- 리뷰 반영: Strict OOXML, 파트 크기, 손상 파트, 문서 본문 파트 경로, 구간 합치기 상한 ----
+STRICT_R = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+
+
+def _to_strict(data: bytes) -> bytes:
+    import zipfile
+    src = zipfile.ZipFile(io.BytesIO(data))
+    old = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    return make_zip({n: src.read(n).replace(old.encode(), STRICT_R.encode()) for n in src.namelist()})
+
+
+def test_strict_ooxml_xlsx_and_pptx_order():
+    secs = ex(_to_strict(make_xlsx([("요약", [["엄격 형식 통합 문서 본문"]])])), "xlsx")
+    assert secs and "엄격 형식 통합 문서 본문" in secs[0].text
+    secs = ex(_to_strict(make_pptx(["첫 번째 파일 슬라이드", "두 번째 파일 슬라이드"], order=[2, 1])), "pptx")
+    assert [s.text for s in secs] == ["두 번째 파일 슬라이드", "첫 번째 파일 슬라이드"]
+
+
+def test_every_part_size_checked_before_reading(monkeypatch):
+    data = make_xlsx([("A", [["짧은 문자열"]])])
+    import zipfile
+    src = zipfile.ZipFile(io.BytesIO(data))
+    parts = {n: src.read(n) for n in src.namelist()}
+    parts["xl/workbook.xml"] = parts["xl/workbook.xml"].replace(b"<sheets>", b"<!--" + b"x" * 5000 + b"--><sheets>")
+    monkeypatch.setattr(office, "MAX_TEXT_XML_BYTES", 2000)
+    with pytest.raises(TooLarge):
+        ex(make_zip(parts), "xlsx")
+
+
+def test_corrupt_part_is_invalid():
+    data = bytearray(make_docx(["손상된 압축 데이터가 들어 있는 문서 본문입니다 " * 20]))
+    import zipfile
+    info = zipfile.ZipFile(io.BytesIO(bytes(data))).getinfo("word/document.xml")
+    start = info.header_offset + 30 + len(info.filename) + len(info.extra)
+    for k in range(start + 5, start + 15):
+        data[k] ^= 0xFF
+    with pytest.raises(InvalidFile):
+        ex(bytes(data), "docx")
+
+
+def test_docx_main_part_from_root_rels():
+    from conftest import W, REL
+    doc = f"<w:document {W}><w:body><w:p><w:r><w:t>다른 이름의 본문 파트에서 읽은 문장</w:t></w:r></w:p></w:body></w:document>"
+    rel = (f'<Relationships {REL}><Relationship Id="rId1" Target="/word/document2.xml" '
+           'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/></Relationships>')
+    secs = ex(make_zip({"_rels/.rels": rel, "word/document2.xml": doc}), "docx")
+    assert "다른 이름의 본문 파트에서 읽은 문장" in secs[0].text
+
+
+def test_docx_nested_paragraphs_and_fallback_once():
+    from conftest import w_p
+    textbox = (f"<w:p><w:r><mc:AlternateContent><mc:Choice><w:txbxContent>{w_p('글상자 안의 문장')}</w:txbxContent>"
+               f"</mc:Choice><mc:Fallback><w:txbxContent>{w_p('글상자 안의 문장')}</w:txbxContent></mc:Fallback>"
+               "</mc:AlternateContent></w:r></w:p>")
+    text = ex(make_docx(["바깥 문단 첫 줄"], extra_body=textbox), "docx")[0].text
+    assert text.count("글상자 안의 문장") == 1 and "바깥 문단 첫 줄" in text
+
+
+def test_prefetch_merge_size_capped():
+    import os
+    import zipfile
+    src = zipfile.ZipFile(io.BytesIO(make_pptx([f"슬라이드 본문 {i}" for i in range(30)])))
+    parts = {}
+    for name in src.namelist():
+        parts[name] = src.read(name)
+        if name.startswith("ppt/slides/slide"):
+            parts[name + ".pad"] = os.urandom(900 * 1024)  # 슬라이드마다 1MB 미만 이미지가 끼어 있다
+    data = make_zip(parts)
+    f = RangeFile(range_server(data, []), "https://s3/x.pptx", lambda: None, 100)
+    assert len(extract_office(f, "pptx")) == 30
+    from notion_pdf_mcp.remote import MAX_MERGED
+    assert max(len(d) for _, d in f._blocks) <= MAX_MERGED + 64 * 1024
+
+
+def test_range_rejects_response_for_other_offset():
+    data = make_docx(["구간 응답 확인용 문서"])
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(206, content=data[-64:], headers={"Content-Range": f"bytes {len(data) - 64}-{len(data) - 1}/{len(data)}"})
+        return httpx.Response(200, content=data)
+
+    f = RangeFile(httpx.Client(transport=httpx.MockTransport(handler)), "https://s3/x", lambda: None, 10**7)
+    with pytest.raises(RuntimeError):
+        f.seek(0)
+        f.read(10)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from dataclasses import asdict
@@ -26,15 +27,15 @@ def search_files(query: str, limit: int = 10) -> dict:
     return out
 
 
+_SECTIONS_RE = re.compile(r"^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$")
+
+
 def parse_sections(spec: str) -> tuple[int, int]:
-    spec = (spec or "1").strip()
-    if "-" in spec:
-        a, b = spec.split("-", 1)
-        first, last = int(a), int(b)
-    else:
-        first = last = int(spec)
-    if first < 1 or last < first:
-        raise ValueError("sections 는 '3' 또는 '2-5' 형식이어야 합니다.")
+    m = _SECTIONS_RE.match(spec or "1")
+    first = int(m.group(1)) if m else 0
+    last = int(m.group(2) or first) if m else 0
+    if first < 1 or last < first or last > 10**9:
+        raise ValueError(f"sections={spec!r}: 구간 번호(section)로 '3' 또는 '2-5' 형식이어야 합니다.")
     return first, min(last, first + MAX_READ_SECTIONS - 1)
 
 
@@ -46,10 +47,11 @@ def read_file(file_id: str, sections: str = "1-3") -> str:
     first, last = parse_sections(sections)
     rows = s.read(file_id, first, last)
     page = s.page(f["page_id"])
-    head = (f"# {f['name']} ({f['kind'] or 'pdf'}, 전체 {f['page_count'] or '?'}개 구간, 상태 {f['status']})\n"
+    head = (f"# {f['name']} ({f['kind'] or '색인 대상 아님'}, 전체 {f['page_count'] or '?'}개 구간, 상태 {f['status']})\n"
             f"Notion 페이지: {page['title'] if page else ''} {page['url'] if page else ''}\n")
     if not rows:
-        return head + f"\n구간 {first}-{last} 에 추출된 텍스트가 없습니다."
+        span = f"{first}" if first == last else f"{first}-{last}"
+        return head + f"\n구간 {span} 에 추출된 텍스트가 없습니다."
     body = "\n\n".join(f"--- [{r['page_no']}] {section_label(r['page_no'], r['label'])} ---\n{r['text']}"
                          for r in rows)
     more = "" if last >= (f["page_count"] or 0) else f"\n\n(다음 구간: sections='{last + 1}-{last + 3}')"

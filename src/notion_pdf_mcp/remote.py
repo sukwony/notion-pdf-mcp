@@ -18,6 +18,7 @@ MIN_BLOCK = 64 * 1024
 MAX_BLOCK = 8 * 1024 * 1024
 # prefetch 할 때 이보다 가까운 구간은 한 번의 요청으로 합친다. 요청 한 번의 지연(수백 ms)이 1MB 안팎을 받는 시간과 비슷하다.
 MERGE_GAP = 1024 * 1024
+MAX_MERGED = 8 * 1024 * 1024  # 합친 구간 하나의 최대 크기(사이사이 미디어를 함께 받는 양을 제한)
 _CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 
 
@@ -76,7 +77,10 @@ class RangeFile:
         return int(m.group(3))
 
     def _fetch(self, start: int, last: int) -> None:
-        _, _, data = self._get(f"bytes={start}-{last}")
+        status, headers, data = self._get(f"bytes={start}-{last}")
+        m = _CONTENT_RANGE.match(headers.get("content-range", ""))
+        if status != 206 or not m or int(m.group(1)) != start:
+            raise RuntimeError(f"요청한 구간과 다른 응답입니다: {status} {headers.get('content-range')!r}")
         self._blocks.append((start, data))
         self._last_end = start + len(data)
 
@@ -88,7 +92,7 @@ class RangeFile:
                       if a < b and self._cached(max(0, a), min(b, self.size) - max(0, a)) is None)
         merged: list[list[int]] = []
         for a, b in todo:
-            if merged and a - merged[-1][1] <= MERGE_GAP:
+            if merged and a - merged[-1][1] <= MERGE_GAP and b - merged[-1][0] <= MAX_MERGED:
                 merged[-1][1] = max(merged[-1][1], b)
             else:
                 merged.append([a, b])

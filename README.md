@@ -77,6 +77,11 @@ Windows 경로는 JSON에서 역슬래시를 두 번 씁니다(예: `"C:\\Users\
 
 서버 안내문(instructions)에 "Notion 검색과 search_files 를 함께 호출"하도록 적어 두었습니다.
 
+이전 버전(PDF만 색인)에서 업그레이드하는 경우:
+- 도구 이름이 `search_pdfs`→`search_files`, `read_pdf`→`read_file`로, `read_file`의 인자가 `pages`→`sections`로 바뀌었습니다. 권한 허용 목록(`mcp__notion-pdf__search_pdfs` 등)이나 프롬프트에 이전 이름을 적었다면 함께 바꾸고 MCP 클라이언트를 재시작하세요.
+- CLI `search`·`status`의 JSON 키도 바뀌었습니다: `pdf_page`→`section`, `pdf_page_count`→`section_count`, `pdf_files`→`files`, `pdf_pages_indexed`→`sections_indexed`.
+- 업그레이드 후 첫 색인에서는 Office 파일을 찾기 위해 이미 스캔한 페이지를 한 번 다시 스캔합니다. 이미 색인한 PDF는 다시 내려받지 않습니다.
+
 ## 색인 주기
 
 - launchd(macOS) 또는 작업 스케줄러(Windows)가 3시간마다 `notion-pdf index` 를 실행합니다(잠자기 중이었다면 깨어난 뒤 실행). 실패하면 10분 뒤 다시 실행합니다.

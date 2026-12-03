@@ -8,6 +8,7 @@ pymupdf.TOOLS.mupdf_display_errors(False)
 
 MIN_CHARS_PER_PAGE = 15  # 이보다 적으면 스캔본(텍스트 레이어 없음)으로 본다
 
+# 형식을 추가하면 crawler.SCAN_VERSION 도 올린다. 그래야 바뀌지 않은 페이지의 unsupported 파일도 다시 처리한다.
 KINDS = {".pdf": "pdf", ".docx": "docx", ".pptx": "pptx", ".xlsx": "xlsx"}
 
 
@@ -32,9 +33,14 @@ def kind_of(*names: str) -> str | None:
 def extract_pages(data: bytes) -> list[str]:
     if not data.lstrip()[:5].startswith(b"%PDF"):
         raise InvalidFile("PDF 파일이 아닙니다.")
-    with pymupdf.open(stream=data, filetype="pdf") as doc:
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except pymupdf.FileDataError as e:
+        raise InvalidFile(f"PDF 를 열지 못했습니다(손상된 파일): {e}") from e
+    with doc:
         if doc.needs_pass:
-            raise ValueError("암호가 걸린 PDF 입니다.")
+            # 다시 받아도 같으므로 영구 실패(invalid)로 기록한다. 일시적 오류(error)만 다음 실행에 다시 시도한다.
+            raise InvalidFile("암호가 걸린 PDF 입니다.")
         return [p.get_text("text") for p in doc]
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import posixpath
 import re
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import BinaryIO
@@ -26,7 +27,11 @@ MIN_CHARS = 15  # 이보다 적으면 텍스트가 없는 파일(no_text)로 본
 # 필드 코드·삭제된 변경 내용, 쪽 번호·날짜 필드.
 _SKIP = {"Fallback", "pPr", "rPr", "rPh", "instrText", "delText", "fld"}
 _SPACES = re.compile(r"[  　]+")
-_R_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+
+
+def _rid(el: ET.Element) -> str:
+    """r:id 속성. Transitional·Strict OOXML 의 관계 네임스페이스가 달라 이름 끝으로 찾는다."""
+    return next((v for k, v in el.attrib.items() if k.endswith("relationships}id")), "")
 
 
 @dataclass
@@ -124,11 +129,32 @@ class _Package:
         if total > MAX_TEXT_XML_BYTES:
             raise TooLarge(f"텍스트 XML {total // (1024 * 1024)}MB 가 상한 {MAX_TEXT_XML_BYTES // (1024 * 1024)}MB 를 넘습니다.")
 
-    def xml(self, part: str) -> ET.Element:
+    def _info(self, part: str) -> zipfile.ZipInfo:
+        """파트 정보. 압축을 풀기 전에 크기를 확인한다(텍스트 파트 합계는 check_size 가 따로 확인)."""
         try:
-            return ET.fromstring(self.z.read(part))
+            info = self.z.getinfo(part)
         except KeyError as e:
             raise InvalidFile(f"필수 파트 {part} 가 없습니다.") from e
+        if info.file_size > MAX_TEXT_XML_BYTES:
+            raise TooLarge(f"파트 {part} 가 {info.file_size // (1024 * 1024)}MB 로 상한을 넘습니다.")
+        return info
+
+    def xml(self, part: str) -> ET.Element:
+        return ET.fromstring(self.z.read(self._info(part)))
+
+    def iter_blocks(self, part: str, tag: str):
+        """part 에서 가장 바깥의 tag 요소마다 텍스트를 하나씩 돌려준다. 트리 전체를 메모리에 올리지 않는다."""
+        depth = skip = 0
+        with self.z.open(self._info(part)) as f:
+            for ev, el in ET.iterparse(f, events=("start", "end")):
+                name = _local(el.tag)
+                if name in _SKIP:
+                    skip += 1 if ev == "start" else -1
+                elif name == tag and not skip:
+                    depth += 1 if ev == "start" else -1
+                    if ev == "end" and depth == 0:
+                        yield _text(el)
+                        el.clear()
 
     def rels(self, part: str) -> dict[str, tuple[str, str]]:
         """파트의 관계 파일을 읽어 {rId: (Type, 절대 경로)} 를 돌려준다."""
@@ -154,14 +180,15 @@ def _numbered(names: set[str], pattern: str) -> list[str]:
 
 # ---- docx ----
 def _docx(pkg: _Package) -> list[Section]:
-    main = "word/document.xml"
+    main = next((p for t, p in pkg.rels("").values() if t.endswith("/officeDocument")), "word/document.xml")
     extra = (_numbered(pkg.names, r"word/header(\d+)\.xml") + _numbered(pkg.names, r"word/footer(\d+)\.xml")
              + [p for p in ("word/footnotes.xml", "word/endnotes.xml") if p in pkg.names])
     pkg.check_size([main, *extra])
     pkg.prefetch([main, *extra])
-    lines = _clean_lines(_text(pkg.xml(main)))
-    for part in extra:
-        lines += _clean_lines(_text(pkg.xml(part)))
+    lines = []
+    for part in (main, *extra):
+        for para in pkg.iter_blocks(part, "p"):
+            lines += _clean_lines(para)
     return [Section(f"구간 {i}", "\n".join(c), _chars(c)) for i, c in enumerate(_chunk(lines), start=1)]
 
 
@@ -174,7 +201,7 @@ def _slide_parts(pkg: _Package) -> list[str]:
         ordered = []
         for el in pkg.xml(pres).iter():
             if _local(el.tag) == "sldId":
-                rel = rels.get(el.get(_R_ID, ""))
+                rel = rels.get(_rid(el))
                 if rel and rel[1] in pkg.names:
                     ordered.append(rel[1])
         if ordered:
@@ -207,14 +234,14 @@ def _pptx(pkg: _Package) -> list[Section]:
 def _shared_strings(pkg: _Package, part: str) -> list[str]:
     if part not in pkg.names:
         return []
-    return [_text(si).replace("\n", " ") for si in pkg.xml(part) if _local(si.tag) == "si"]
+    return [t.replace("\n", " ") for t in pkg.iter_blocks(part, "si")]
 
 
 def _sheet_rows(pkg: _Package, part: str, shared: list[str]) -> list[tuple[int, str]]:
     """문자열 셀만 탭으로 이어 (행 번호, 줄) 목록을 만든다. 숫자·날짜·불리언 셀은 넣지 않는다."""
     rows = []
     n = 0
-    with pkg.z.open(part) as f:
+    with pkg.z.open(pkg._info(part)) as f:
         for _, el in ET.iterparse(f):
             if _local(el.tag) != "row":
                 continue
@@ -252,7 +279,7 @@ def _xlsx(pkg: _Package) -> list[Section]:
     sheets = []
     for el in pkg.xml(wb).iter():
         if _local(el.tag) == "sheet":
-            rel = rels.get(el.get(_R_ID, ""))
+            rel = rels.get(_rid(el))
             if rel and rel[1] in pkg.names:
                 sheets.append((el.get("name", ""), rel[1]))
     shared_part = next((p for t, p in rels.values() if t.endswith("/sharedStrings")), "xl/sharedStrings.xml")
@@ -285,6 +312,9 @@ def extract_office(fp: BinaryIO, kind: str) -> list[Section]:
             return _xlsx(pkg)
     except ET.ParseError as e:
         raise InvalidFile(f"XML 을 읽지 못했습니다: {e}") from e
+    except (zipfile.BadZipFile, zlib.error, NotImplementedError) as e:
+        # 손상된 파트(CRC 불일치·깨진 압축 데이터)나 지원하지 않는 압축 방식. 다시 받아도 같으므로 영구 실패로 둔다.
+        raise InvalidFile(f"ZIP 파트를 읽지 못했습니다: {e}") from e
     raise ValueError(f"지원하지 않는 형식: {kind}")
 
 

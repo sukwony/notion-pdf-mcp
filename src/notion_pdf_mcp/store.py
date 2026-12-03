@@ -132,13 +132,20 @@ class Store:
         self.db.executescript(SCHEMA)
         self._migrate()
 
+    def _missing_columns(self) -> list[tuple[str, str, str]]:
+        return [(t, c, d) for t, c, d in _ADDED_COLUMNS
+                if c not in {r[1] for r in self.db.execute(f"PRAGMA table_info({t})")}]
+
     def _migrate(self) -> None:
-        for table, col, decl in _ADDED_COLUMNS:
-            cols = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
-            if col not in cols:
-                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-                if (table, col) == ("files", "kind"):
-                    self.db.execute("UPDATE files SET kind='pdf'")  # 이전 버전은 PDF 만 기록했다
+        if self._missing_columns():
+            # 열 추가와 기존 행 갱신을 한 트랜잭션으로 처리한다. 색인 프로세스와 MCP 서버가 동시에 열어도
+            # 쓰기 잠금을 잡은 뒤 다시 확인하므로 같은 열을 두 번 추가하지 않는다.
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                for table, col, decl in self._missing_columns():
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+                    if (table, col) == ("files", "kind"):
+                        self.db.execute("UPDATE files SET kind='pdf'")  # 이전 버전은 PDF 만 기록했다
         # 이전 버전의 not_pdf → invalid. 바꿀 행이 있을 때만 쓴다(MCP 조회마다 쓰기 잠금을 잡지 않도록).
         if self.db.execute("SELECT 1 FROM files WHERE status='not_pdf' LIMIT 1").fetchone():
             self.db.execute("UPDATE files SET status='invalid' WHERE status='not_pdf'")
@@ -302,7 +309,8 @@ class Store:
         ext_counts: dict[str, int] = {}
         for (name,) in q("SELECT name FROM files WHERE status='unsupported'"):
             base = (name or "").strip().lower()
-            ext = base.rsplit(".", 1)[1] if "." in base else "(확장자 없음)"
+            ext = base.rsplit(".", 1)[1] if "." in base else ""
+            ext = ext or "(확장자 없음)"
             ext = ext if len(ext) <= 10 else "(기타)"
             ext_counts[ext] = ext_counts.get(ext, 0) + 1
         top_ext = dict(sorted(ext_counts.items(), key=lambda kv: -kv[1])[:10])

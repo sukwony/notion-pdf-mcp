@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from . import service
 
@@ -32,7 +33,10 @@ def search_files(query: str, limit: int = 10) -> dict:
 @mcp.tool()
 def read_file(file_id: str, sections: str = "1-3") -> str:
     """search_files 결과의 file_id 로 특정 구간의 전체 텍스트를 읽는다. sections 는 구간 번호(section) 기준 '4' 또는 '3-6' 형식(한 번에 최대 10개)."""
-    return service.read_file(file_id, sections)
+    try:
+        return service.read_file(file_id, sections)
+    except ValueError as e:
+        raise ToolError(str(e)) from e
 
 
 @mcp.tool()

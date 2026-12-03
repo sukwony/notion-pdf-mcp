@@ -83,7 +83,11 @@ def cmd_search(args: argparse.Namespace) -> int:
 def cmd_read(args: argparse.Namespace) -> int:
     from .service import read_file
 
-    print(read_file(args.file_id, args.sections))
+    try:
+        print(read_file(args.file_id, args.sections))
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
     return 0
 
 
