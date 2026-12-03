@@ -1,6 +1,6 @@
 """색인 대상 파일 추출: 첨부 파일 URL 과 형식을 받아 구간 목록과 처리 상태를 돌려준다.
 
-- PDF 는 전체를 내려받아 PyMuPDF 로 쪽마다 추출한다(pdf.py).
+- PDF 는 전체를 임시 파일로 내려받아 PyMuPDF 로 쪽마다 추출하고(pdf.py), 처리 후 임시 파일을 지운다.
 - Office 파일은 Range 요청으로 텍스트 XML 만 받아 추출한다(office.py, remote.py, docs/adr/0001).
 - 서명 URL 이 만료되면 호출자가 준 refresh() 로 새 URL 을 받아 한 번 다시 요청한다.
 - 다시 시도해도 같은 결과(ok·no_text·too_large·invalid)는 처리 상태로 돌려주고,
@@ -10,9 +10,13 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import re
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 
@@ -23,7 +27,13 @@ from .pdf import extract_pages, has_text_layer
 from .remote import RangeFile, get_signed
 from .store import INVALID, NO_TEXT, OK, TOO_LARGE
 
+log = logging.getLogger(__name__)
+
 KINDS = {".pdf": "pdf", ".docx": "docx", ".pptx": "pptx", ".xlsx": "xlsx"}
+MB = 1024 * 1024
+# Range 를 지원하지 않는 서버에서 Office 파일 전체를 메모리로 받을 때의 상한(docs/adr/0001).
+# PDF 는 임시 파일로 받으므로 max_bytes 를 그대로 쓰지만, 이 경우는 메모리에 올리므로 따로 제한한다.
+MAX_OFFICE_FULL_BYTES = 100 * MB
 
 _WS = re.compile(r"\s+")
 _LINE_WS = re.compile(r"[^\S\t\n]+")  # 탭·줄바꿈을 뺀 공백
@@ -51,38 +61,57 @@ class Extraction:
 
 
 def extract_file(http: httpx.Client, url: str, kind: str, refresh: Callable[[], str | None],
-                 max_bytes: int) -> Extraction:
-    """색인 대상 파일 하나를 추출한다. max_bytes 는 PDF(와 Range 미지원 서버의 Office 파일)의 크기 상한."""
+                 max_bytes: int, tmp_dir: Path | None = None) -> Extraction:
+    """색인 대상 파일 하나를 추출한다.
+
+    max_bytes 는 PDF 의 크기 상한이다(Range 미지원 서버의 Office 파일은 MAX_OFFICE_FULL_BYTES 와 둘 중 작은 값).
+    tmp_dir 은 PDF 를 받을 임시 파일 폴더다(없으면 만든다). 색인은 데이터 폴더의 tmp/ 를 넘긴다.
+    None 이면 OS 임시 폴더를 쓴다(테스트와 일회성 호출용).
+    """
     try:
         if kind == "pdf":
-            return _pdf(http, url, refresh, max_bytes)
-        return _office(http, url, kind, refresh, max_bytes)
+            return _pdf(http, url, refresh, max_bytes, tmp_dir)
+        return _office(http, url, kind, refresh, min(max_bytes, MAX_OFFICE_FULL_BYTES))
     except TooLarge as e:
         return Extraction(TOO_LARGE, [], error=str(e))
     except InvalidFile as e:
         return Extraction(INVALID, [], error=str(e))
 
 
-def _pdf(http: httpx.Client, url: str, refresh: Callable[[], str | None], max_bytes: int) -> Extraction:
-    with get_signed(http, url, refresh) as (r, _):
-        r.raise_for_status()
-        size = int(r.headers.get("content-length") or 0) or None
-        if size and size > max_bytes:
-            return _too_large(size, max_bytes)
-        buf = bytearray()
-        for chunk in r.iter_bytes():
-            buf += chunk
-            if len(buf) > max_bytes:
-                return _too_large(len(buf), max_bytes)
-    pages = extract_pages(bytes(buf))
+def _pdf(http: httpx.Client, url: str, refresh: Callable[[], str | None], max_bytes: int,
+         tmp_dir: Path | None) -> Extraction:
+    # 큰 PDF 도 메모리에 전체를 올리지 않도록 임시 파일로 받아 연다. 예외가 발생해도 임시 파일을 지운다.
+    if tmp_dir is not None:
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(suffix=".pdf", dir=tmp_dir)
+    path = Path(name)
+    try:
+        # 쓰기 핸들을 닫은 뒤에 연다(Windows 는 열려 있는 파일을 다른 핸들로 열거나 지우지 못한다).
+        with os.fdopen(fd, "wb") as out, get_signed(http, url, refresh) as (r, _):
+            r.raise_for_status()
+            size = int(r.headers.get("content-length") or 0) or None
+            if size and size > max_bytes:
+                return _too_large(size, max_bytes)
+            size = 0
+            for chunk in r.iter_bytes():
+                out.write(chunk)
+                size += len(chunk)
+                if size > max_bytes:
+                    return _too_large(size, max_bytes)
+        pages = extract_pages(path)
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as e:  # Windows 에서 다른 프로그램(백신 등)이 잠시 연 파일. 추출 결과는 그대로 돌려주고 다음 실행에서 지운다
+            log.warning("임시 파일을 지우지 못함 %s: %s", path, e)
     sections = [(None, _normalize_text(p)) for p in pages]
     if has_text_layer(pages):
-        return Extraction(OK, sections, len(buf))
-    return Extraction(NO_TEXT, sections, len(buf), "텍스트 레이어 없음(스캔본 추정)")
+        return Extraction(OK, sections, size)
+    return Extraction(NO_TEXT, sections, size, "텍스트 레이어 없음(스캔본 추정)")
 
 
 def _too_large(size: int, max_bytes: int) -> Extraction:
-    return Extraction(TOO_LARGE, [], size, f"{max_bytes // (1024 * 1024)}MB 초과")
+    return Extraction(TOO_LARGE, [], size, f"{max_bytes // MB}MB 초과")
 
 
 def _office(http: httpx.Client, url: str, kind: str, refresh: Callable[[], str | None], max_bytes: int) -> Extraction:

@@ -47,7 +47,7 @@ def log_path() -> Path:
 @dataclass
 class Settings:
     exclude_page_ids: set[str] = field(default_factory=set)
-    max_pdf_mb: int = 100
+    max_pdf_mb: int = 300
     incremental_hours: int = 3
     full_days: int = 7
 

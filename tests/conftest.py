@@ -1,3 +1,5 @@
+import os
+
 import pymupdf
 import pytest
 
@@ -12,6 +14,14 @@ def make_pdf(pages: list[str]) -> bytes:
     for text in pages:
         page = doc.new_page()
         page.insert_text((50, 72), text, fontname="korea", fontsize=11)
+    return doc.tobytes()
+
+
+def big_pdf(mb: int, text: str = "Large report body text for search") -> bytes:
+    """본문 한 쪽과 압축되지 않는 첨부(mb MB)가 든 PDF."""
+    doc = pymupdf.open()
+    doc.new_page().insert_text((50, 72), text, fontname="korea", fontsize=11)
+    doc.embfile_add("blob.bin", os.urandom(mb * 1024 * 1024))
     return doc.tobytes()
 
 

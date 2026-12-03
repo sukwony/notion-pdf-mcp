@@ -1,6 +1,6 @@
 import httpx
 import pytest
-from conftest import make_pdf
+from conftest import big_pdf, make_pdf
 
 from notion_pdf_mcp.config import Settings
 from notion_pdf_mcp.crawler import Indexer, file_id_from_url
@@ -412,3 +412,63 @@ def test_file_kept_when_its_block_cannot_be_read(tmp_path):
     n.pages[0]["last_edited_time"] = "2026-01-03T00:00:00.000Z"
     idx.run(full=True)
     assert store.search("계약서 본문")
+
+
+# ---- 크기 상한을 올리면 too_large 파일을 다시 처리(#5) ----
+def test_too_large_reprocessed_on_unchanged_page_after_limit_raised(tmp_path):
+    n, store, _idx, downloads = setup(tmp_path)
+    http = make_http({FID1: big_pdf(2, "상한을 넘던 보고서 본문입니다"), FID2: make_pdf(["견적서"])}, downloads)
+    idx = Indexer(n, store, Settings(max_pdf_mb=1), http=http)
+    idx.run(full=True)
+    assert store.file(FID1)["status"] == "too_large"
+    before = len(downloads)
+    idx.run(full=False)
+    assert len(downloads) == before  # 상한이 그대로면 다시 받지 않는다
+    idx = Indexer(n, store, Settings(max_pdf_mb=3), http=http)
+    idx.run(full=True)  # 전체 색인은 바뀌지 않은 페이지를 다시 스캔하지 않는다
+    assert store.file(FID1)["status"] == "too_large"
+    idx.run(full=False)  # 다음 증분 색인에서 처리한다
+    assert store.file(FID1)["status"] == "ok" and store.search("상한을 넘던 보고서")
+    assert len(downloads) == before + 1
+    idx.run(full=False)
+    assert len(downloads) == before + 1  # 처리한 뒤에는 다시 받지 않는다
+
+
+def test_too_large_retry_of_unreadable_page_runs_once_per_limit(tmp_path):
+    n, store, _idx, downloads = setup(tmp_path)
+    http = make_http({FID1: big_pdf(2), FID2: make_pdf(["견적서"])}, downloads)
+    Indexer(n, store, Settings(max_pdf_mb=1), http=http).run(full=True)
+    n.pages = [p for p in n.pages if p["id"] != "p1"]  # 권한이 없어진 페이지(404)
+    requested = []
+    real_page = n.page
+    n.page = lambda pid: requested.append(pid) or real_page(pid)
+    idx = Indexer(n, store, Settings(max_pdf_mb=3), http=http)
+    idx.run(full=False)
+    idx.run(full=False)
+    assert requested == ["p1"]  # 페이지 요청(404)을 실행마다 반복하지 않는다
+    assert store.file(FID1)["status"] == "too_large"
+
+
+def test_too_large_after_limit_lowered_reprocessed_when_raised_again(tmp_path):
+    n, store, _idx, downloads = setup(tmp_path)
+    fid3 = "44444444-4444-4444-4444-444444444444"
+    http = make_http({FID1: make_pdf(["계약서"]), FID2: make_pdf(["견적서"]),
+                      fid3: big_pdf(2, "상한을 내렸다 올린 보고서 본문")}, downloads)
+    Indexer(n, store, Settings(max_pdf_mb=3), http=http).run(full=True)
+    Indexer(n, store, Settings(max_pdf_mb=3), http=http).run(full=False)  # 상한 3MB 까지 재처리했다고 기록
+    from datetime import datetime
+    n.pages.insert(0, page("p3", datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")))  # 증분 색인이 보도록 지금 수정
+    n.children["p3"] = [file_block("b3", fid3, "보고서.pdf")]
+    Indexer(n, store, Settings(max_pdf_mb=1), http=http).run(full=False)  # 상한을 내린 동안 새로 첨부
+    assert store.file(fid3)["status"] == "too_large"
+    Indexer(n, store, Settings(max_pdf_mb=3), http=http).run(full=False)
+    assert store.file(fid3)["status"] == "ok"
+
+
+def test_leftover_temp_files_cleared_at_run_start(tmp_path):
+    from notion_pdf_mcp.config import data_dir
+    _n, _store, idx, _downloads = setup(tmp_path)
+    (data_dir() / "tmp").mkdir(parents=True)
+    (data_dir() / "tmp" / "tmpabc.pdf").write_bytes(b"partial")  # 강제 종료로 남은 파일
+    idx.run(full=True)
+    assert list((data_dir() / "tmp").iterdir()) == []

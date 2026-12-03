@@ -4,7 +4,7 @@ Notion 검색은 첨부 파일(PDF·Word·PowerPoint·Excel)의 **파일 이름�
 
 - 색인 대상: 페이지 본문의 파일/PDF 블록(토글·목록 안에 중첩된 것 포함), 데이터베이스 "파일과 미디어" 속성에 **Notion으로 업로드한** PDF·docx·pptx·xlsx. 외부 링크 파일, 텍스트 레이어가 없는 스캔본(OCR), 구형 형식(.doc·.ppt·.xls)과 한글(.hwp)은 제외합니다. 색인하지 않는 형식의 첨부 파일도 목록에는 기록해 두므로, 나중에 형식을 추가할 때 페이지를 다시 스캔하지 않아도 됩니다.
   - pptx: 슬라이드 본문과 발표자 노트. docx: 본문·표·머리글·바닥글·각주. xlsx: 문자열 셀과 시트 이름(숫자·날짜 셀은 색인하지 않습니다).
-  - 큰 Office 파일도 HTTP Range 요청으로 텍스트가 든 부분만 내려받습니다(예: 47MB pptx에서 0.25MB). PDF는 `max_pdf_mb`(기본 100MB)까지만 색인합니다.
+  - 큰 Office 파일도 HTTP Range 요청으로 텍스트가 든 부분만 내려받습니다(예: 47MB pptx에서 0.25MB). PDF는 데이터 폴더의 임시 파일로 받아 처리한 뒤 지우며, `max_pdf_mb`(기본 300MB)까지만 색인합니다.
 - 저장: 추출한 텍스트만 데이터 폴더의 `index.db`(SQLite)에 저장하고, 원본 파일은 저장하지 않습니다. 외부 전송은 Notion API 호출과 첨부 파일 다운로드뿐입니다.
   - 데이터 폴더: macOS `~/Library/Application Support/notion-pdf-mcp`, Windows `%LOCALAPPDATA%\notion-pdf-mcp`
 - 검색: SQLite FTS5 trigram 키워드 검색. PDF 추출기마다 한국어 띄어쓰기가 다르게 복원되므로 **공백을 무시하고** 비교합니다. 3글자 미만 단어는 LIKE로 처리합니다.
@@ -110,7 +110,7 @@ notion-pdf schedule install|uninstall|run
 
 ```toml
 exclude_page_ids = ["https://www.notion.so/...페이지-URL", "0123456789abcdef0123456789abcdef"]  # 하위 페이지 포함 제외
-max_pdf_mb = 100
+max_pdf_mb = 300      # 올리면 크기 초과로 건너뛴 PDF 중 새 상한 이하인 파일을 다음 증분 색인에서 처리
 incremental_hours = 3   # 변경 후 `notion-pdf schedule install` 다시 실행
 full_days = 7
 ```

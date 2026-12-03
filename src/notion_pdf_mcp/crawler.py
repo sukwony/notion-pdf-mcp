@@ -148,6 +148,8 @@ class Indexer:
         self.http = http or httpx.Client(timeout=120, follow_redirects=True)
         self.progress = progress or (lambda msg: log.info(msg))
         self.clock = clock or (lambda: datetime.now(UTC))  # error 재시도 간격 판단용
+        self.max_bytes = settings.max_pdf_mb * 1024 * 1024
+        self.tmp_dir = data_dir() / "tmp"  # PDF 를 받는 임시 파일 폴더
 
     # ---- 페이지 블록 스캔 ----
     def walk_blocks(self, block_id: str, page_id: str, failed: list[str] | None = None) -> Iterator[FileRef]:
@@ -228,12 +230,12 @@ class Indexer:
         """파일 하나를 처리한다. 일시적 오류(error)로 끝나면 False."""
         st.files_seen += 1
         if not self.s.begin_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name, ref.kind,
-                                 self.excluded(ref.page_id), run):
+                                 self.excluded(ref.page_id), run, self.max_bytes):
             return True
         save = lambda *a: self.s.save_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name,
                                            ref.kind, *a, run)
         try:
-            x = extract_file(self.http, ref.url, ref.kind, lambda: self._refresh_url(ref), self.cfg.max_pdf_mb * 1024 * 1024)
+            x = extract_file(self.http, ref.url, ref.kind, lambda: self._refresh_url(ref), self.max_bytes, self.tmp_dir)
             save(x.size, x.status, x.error, x.sections)
             if x.status not in (TOO_LARGE, INVALID):
                 st.files_indexed += 1
@@ -293,15 +295,33 @@ class Indexer:
         삭제됐거나(404) 휴지통에 있는 페이지의 파일은 다음 전체 색인에서 정리된다.
         """
         for pid in self.s.claim_error_retry_pages(self.clock()):
-            try:
-                page = self.n.page(pid)
-            except NotionError as e:
-                if e.status in (401,):
-                    raise
-                st.errors.append(f"page {pid}: {e}")
-                continue
-            if not (page.get("in_trash") or page.get("archived")):
-                self._scan_keeping_files_on_error(page, run, st)
+            self._rescan(pid, run, st)
+
+    def _retry_too_large_pages(self, run: int, st: RunStats) -> None:
+        """크기 상한을 올려 다시 처리할 수 있게 된 too_large 파일이 있는 페이지를 다시 스캔한다.
+
+        바뀌지 않은 페이지는 전체 색인에서도 다시 스캔하지 않으므로 여기서 처리한다. 상한을 올린 뒤 한 번만 실행한다
+        (마지막으로 처리한 상한을 meta 에 기록한다). 그래서 읽지 못한 페이지(404·휴지통, 읽지 못한 블록 안의 파일)를
+        실행마다 다시 요청하지 않는다. 그런 파일은 페이지가 수정되거나 상한을 다시 올리면 처리한다.
+        페이지 전체를 다시 스캔하므로 그 페이지의 error 파일도 ERROR_RETRY_HOURS 와 관계없이 함께 다시 시도한다.
+        """
+        done = int(self.s.get_meta("too_large_retry_bytes") or 0)
+        if self.max_bytes <= done:
+            return
+        for pid in self.s.too_large_retry_pages(self.max_bytes):
+            self._rescan(pid, run, st)
+        self.s.set_meta("too_large_retry_bytes", str(self.max_bytes))
+
+    def _rescan(self, pid: str, run: int, st: RunStats) -> None:
+        try:
+            page = self.n.page(pid)
+        except NotionError as e:
+            if e.status in (401,):
+                raise
+            st.errors.append(f"page {pid}: {e}")
+            return
+        if not (page.get("in_trash") or page.get("archived")):
+            self._scan_keeping_files_on_error(page, run, st)
 
     def _save_progress(self, st: RunStats, started: float, position: str | None, done: bool = False) -> None:
         import json
@@ -321,6 +341,15 @@ class Indexer:
         self.s.set_meta("progress", json.dumps(prog, ensure_ascii=False))
 
     # ---- 실행 ----
+    def _clear_tmp(self) -> None:
+        """이전 실행이 강제 종료되어 남은 임시 파일을 지운다. run() 은 RunLock 안에서만 실행되므로 다른 실행의 파일은 없다."""
+        if self.tmp_dir.is_dir():
+            for f in self.tmp_dir.iterdir():
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError as e:  # Windows 에서 다른 프로그램(백신 등)이 잠시 연 파일. 다음 실행에서 다시 지운다
+                    log.warning("임시 파일을 지우지 못함 %s: %s", f, e)
+
     def run(self, full: bool | None = None, rescan: bool = False) -> RunStats:
         started = time.time()
         start_iso = now_iso()
@@ -343,6 +372,10 @@ class Indexer:
         self.progress(f"{st.mode} 색인 시작")
         completed = False
         try:
+            self._clear_tmp()
+            # 상한을 내리면 그 뒤에 too_large 로 기록되는 파일이 있으므로, 다시 올렸을 때 재처리하도록 기록을 낮춘다.
+            if self.max_bytes < int(self.s.get_meta("too_large_retry_bytes") or 0):
+                self.s.set_meta("too_large_retry_bytes", str(self.max_bytes))
             for page in self.n.search_pages(newest_first=True):
                 edited = page.get("last_edited_time", "")
                 if watermark and edited and _parse_ts(edited) < watermark:
@@ -366,7 +399,11 @@ class Indexer:
                 if st.pages_listed % 200 == 0:
                     self.progress(f"페이지 {st.pages_listed}개 확인, 첨부 파일 {st.files_seen}개 발견")
             if not full:
+                # 전체 색인은 error 파일이 있는 페이지를 이미 다시 스캔했다(스캔 완료로 기록하지 않으므로).
+                # 전체 색인에서 다시 스캔하면 목록에 없던 페이지의 파일이 prune 에서 남고 페이지 행만 지워지므로
+                # 두 재시도 모두 증분 색인에서만 실행한다.
                 self._retry_error_pages(run, st)
+                self._retry_too_large_pages(run, st)
             # 페이지 단위 오류(404 등)는 해당 파일을 유지한 채 진행했으므로 정리해도 안전하다.
             if full:
                 self.s.set_meta("pages_total_last_full", str(st.pages_listed))

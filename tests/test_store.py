@@ -137,11 +137,11 @@ def test_finds_chunks_stored_by_previous_version(tmp_path):
 # ---- 첨부 파일 처리 상태 규칙 ----
 from datetime import UTC, datetime, timedelta
 
-from notion_pdf_mcp.store import ERROR, EXCLUDED, INVALID, OK, UNSUPPORTED
+from notion_pdf_mcp.store import ERROR, EXCLUDED, INVALID, OK, TOO_LARGE, UNSUPPORTED
 
 
-def _begin(s, fid, kind="pdf", excluded=False, run=2, page="p1", name="a.pdf"):
-    return s.begin_file(fid, page, "b", None, name, kind, excluded, run)
+def _begin(s, fid, kind="pdf", excluded=False, run=2, page="p1", name="a.pdf", max_bytes=100):
+    return s.begin_file(fid, page, "b", None, name, kind, excluded, run, max_bytes)
 
 
 def test_begin_file_decides_what_to_extract(tmp_path):
@@ -159,6 +159,18 @@ def test_begin_file_decides_what_to_extract(tmp_path):
     assert s.search("ok 파일 본문")  # 구간을 지우지 않는다
     s.save_file("err", "p1", "b", None, "a.pdf", "pdf", 1, ERROR, "503", None, 1)
     assert _begin(s, "err") is True  # error 는 다시 추출
+
+
+def test_too_large_reextracted_only_when_limit_reaches_recorded_size(tmp_path):
+    s = Store(tmp_path / "t.db")
+    s.save_file("big", "p1", "b", None, "a.pdf", "pdf", 150, TOO_LARGE, "100MB 초과", None, 1)
+    s.save_file("unknown", "p2", "b", None, "b.docx", "docx", None, TOO_LARGE, "Range 미지원", None, 1)
+    s.save_file("ok", "p3", "b", None, "c.pdf", "pdf", 10, OK, None, None, 1)
+    assert s.too_large_retry_pages(149) == []
+    assert _begin(s, "big", max_bytes=149) is False  # 상한이 그대로면 다시 받지 않는다
+    assert s.too_large_retry_pages(150) == ["p1"]  # 크기를 모르는 파일은 대상이 아니다
+    assert _begin(s, "big", max_bytes=150) is True
+    assert _begin(s, "unknown", kind="docx", max_bytes=10**9) is False
 
 
 def test_begin_file_excluded_drops_sections(tmp_path):

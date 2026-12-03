@@ -26,8 +26,9 @@ INVALID = "invalid"
 UNSUPPORTED = "unsupported"
 ERROR = "error"
 EXCLUDED = "excluded"
-# 영구 결과: 다시 처리해도 같으므로 다시 처리하지 않는다. 단 unsupported 는 형식이 색인 대상이 되면 다시 처리한다
-# (docs/adr/0002). error 는 ERROR_RETRY_HOURS 뒤에, excluded 는 첨부 파일을 다시 볼 때마다 다시 판단한다.
+# 영구 결과: 다시 처리해도 같으므로 다시 처리하지 않는다. 단 unsupported 는 형식이 색인 대상이 되면(docs/adr/0002),
+# too_large 는 크기 상한이 기록된 크기 이상으로 올라가면 다시 처리한다.
+# error 는 ERROR_RETRY_HOURS 뒤에, excluded 는 첨부 파일을 다시 볼 때마다 다시 판단한다.
 FINAL_STATUSES = (OK, NO_TEXT, TOO_LARGE, INVALID, UNSUPPORTED)
 ERROR_RETRY_HOURS = 12  # 일시적 오류(error) 파일을 다시 시도하는 최소 간격
 
@@ -218,19 +219,24 @@ class Store:
         return self.db.execute("SELECT * FROM files WHERE file_id=?", (file_id,)).fetchone()
 
     def begin_file(self, file_id: str, page_id: str, block_id: str | None, prop: str | None, name: str,
-                   kind: str | None, excluded: bool, run: int) -> bool:
+                   kind: str | None, excluded: bool, run: int, max_bytes: int) -> bool:
         """스캔한 페이지에서 찾은 첨부 파일을 기록하고, 본문을 추출해야 하면 True 를 돌려준다.
 
         True 면 호출자가 추출한 뒤 결과를 save_file 로 기록해야 한다(그 전에는 이번 실행에서 본 것으로 기록되지 않는다).
         False 면 여기서 기록을 마쳤다:
-        - 영구 결과로 끝난 파일은 위치·이름만 갱신한다. unsupported 인데 형식(kind)이 생겼으면 다시 추출한다.
+        - 영구 결과로 끝난 파일은 위치·이름만 갱신한다. unsupported 인데 형식(kind)이 생겼으면,
+          too_large 인데 기록된 크기가 지금 크기 상한(max_bytes) 이하이면 다시 추출한다(크기를 모르면 다시 추출하지 않는다.
+          Range 미지원 서버의 Office 파일, 텍스트 XML 상한을 넘은 Office 파일 등).
+          Content-Length 없이 받다가 멈춘 PDF 는 받은 데까지의 크기가 기록되므로 상한을 올릴 때마다 한 번 다시 받는다.
+          이 조건은 too_large_retry_pages 와 같다. 바꾸면 함께 바꾼다.
         - 제외 목록에 포함된 페이지(하위 페이지 포함)의 파일(excluded=True)은 excluded 로 기록하고 기존 구간을 지운다.
           색인 대상이 아닌 형식이어도 excluded 를 우선한다.
         - 색인 대상이 아닌 형식(kind=None)은 내려받지 않고 unsupported 로 기록한다(docs/adr/0002).
         """
         old = self.file(file_id)
         if old is not None and not excluded and old["status"] in FINAL_STATUSES \
-                and not (old["status"] == UNSUPPORTED and kind):
+                and not (old["status"] == UNSUPPORTED and kind) \
+                and not (old["status"] == TOO_LARGE and old["size"] is not None and old["size"] <= max_bytes):
             self.db.execute(
                 "UPDATE files SET page_id=?, block_id=?, property=?, name=?, seen_run=? WHERE file_id=?",
                 (page_id, block_id, prop, name, run, file_id),
@@ -276,6 +282,13 @@ class Store:
             at = now + timedelta(seconds=time.monotonic() - started)
             self.db.execute("UPDATE files SET indexed_at=? WHERE page_id=? AND status=?", (_iso(at), pid, ERROR))
             yield pid
+
+    def too_large_retry_pages(self, max_bytes: int) -> list[str]:
+        """기록된 크기가 지금 크기 상한(max_bytes) 이하인 too_large 파일이 있는 페이지 id.
+        크기 상한을 올리면 바뀌지 않은 페이지의 파일도 다시 처리하도록 한다(begin_file 이 다시 추출한다).
+        크기를 모르는 파일(size 가 NULL)은 다시 처리하지 않는다. 조건은 begin_file 과 같다. 바꾸면 함께 바꾼다."""
+        return [r[0] for r in self.db.execute(
+            "SELECT DISTINCT page_id FROM files WHERE status=? AND size IS NOT NULL AND size <= ?", (TOO_LARGE, max_bytes))]
 
     def save_file(self, file_id: str, page_id: str, block_id: str | None, prop: str | None, name: str,
                   kind: str | None, size: int | None, status: str, error: str | None,
