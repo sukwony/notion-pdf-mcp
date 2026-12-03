@@ -5,7 +5,8 @@ import pytest
 from conftest import make_docx, make_pptx, make_xlsx, make_zip
 
 from notion_pdf_mcp import office
-from notion_pdf_mcp.extract import InvalidFile, TooLarge, kind_of
+from notion_pdf_mcp.errors import InvalidFile, TooLarge
+from notion_pdf_mcp.extract import kind_of
 from notion_pdf_mcp.office import extract_office, has_text
 from notion_pdf_mcp.remote import RangeFile
 

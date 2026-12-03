@@ -24,12 +24,9 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 from .config import Settings, data_dir, normalize_id
-from .extract import InvalidFile, TooLarge, extract_pages, has_text_layer, kind_of
+from .extract import extract_file, kind_of
 from .notion import Notion, NotionError
-from .office import extract_office
-from .office import has_text as office_has_text
-from .remote import RangeFile
-from .store import ERROR, INVALID, NO_TEXT, OK, TOO_LARGE, Store, now_iso
+from .store import ERROR, INVALID, TOO_LARGE, Store, now_iso
 
 log = logging.getLogger("notion_pdf_mcp")
 
@@ -217,28 +214,6 @@ class Indexer:
         return any(x in self.cfg.exclude_page_ids for x in self.resolve_ancestors(page_id))
 
     # ---- 파일 처리 ----
-    def _download(self, ref: FileRef) -> tuple[bytes | None, int | None, bool]:
-        """(내용, 크기, 크기 상한 초과 여부)."""
-        limit = self.cfg.max_pdf_mb * 1024 * 1024
-        url = ref.url
-        for attempt in range(2):
-            with self.http.stream("GET", url) as r:
-                if r.status_code in (400, 403) and attempt == 0:
-                    url = self._refresh_url(ref)
-                    if url:
-                        continue
-                r.raise_for_status()
-                size = int(r.headers.get("content-length") or 0) or None
-                if size and size > limit:
-                    return None, size, True
-                buf = bytearray()
-                for chunk in r.iter_bytes():
-                    buf += chunk
-                    if len(buf) > limit:
-                        return None, len(buf), True
-                return bytes(buf), len(buf), False
-        raise RuntimeError("다운로드 URL 을 갱신하지 못했습니다.")
-
     def _refresh_url(self, ref: FileRef) -> str | None:
         """서명 URL 이 만료되면 블록·페이지를 다시 조회해 새 URL 을 받는다."""
         if ref.block_id:
@@ -249,25 +224,6 @@ class Indexer:
                 return f.url
         return None
 
-    def _extract(self, ref: FileRef) -> tuple[list[tuple[str | None, str]], int | None, str, str | None]:
-        """(구간 목록, 크기, 상태, 오류 설명). 크기 초과는 TooLarge, 형식 불일치는 InvalidFile 을 낸다."""
-        if ref.kind == "pdf":
-            data, size, too_large = self._download(ref)
-            if too_large:
-                raise TooLarge(f"{self.cfg.max_pdf_mb}MB 초과", size)
-            pages = extract_pages(data)
-            ok = has_text_layer(pages)
-            return [(None, p) for p in pages], size, (OK if ok else NO_TEXT), \
-                (None if ok else "텍스트 레이어 없음(스캔본 추정)")
-        f = RangeFile(self.http, ref.url, lambda: self._refresh_url(ref), self.cfg.max_pdf_mb * 1024 * 1024)
-        try:
-            sections = extract_office(f, ref.kind)
-        finally:
-            f.close()
-        ok = office_has_text(sections)
-        return [(s.label, s.text) for s in sections], f.size, (OK if ok else NO_TEXT), \
-            (None if ok else "추출한 텍스트가 거의 없음")
-
     def process_file(self, ref: FileRef, run: int, st: RunStats) -> bool:
         """파일 하나를 처리한다. 일시적 오류(error)로 끝나면 False."""
         st.files_seen += 1
@@ -277,15 +233,11 @@ class Indexer:
         save = lambda *a: self.s.save_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name,
                                            ref.kind, *a, run)
         try:
-            sections, size, status, error = self._extract(ref)
-            save(size, status, error, sections)
-            st.files_indexed += 1
-            self.progress(f"색인: {ref.name} ({len(sections)}개 구간, {status})")
-        except TooLarge as e:
-            size = e.args[1] if len(e.args) > 1 else None
-            save(size, TOO_LARGE, str(e.args[0]), None)
-        except InvalidFile as e:
-            save(None, INVALID, str(e), None)
+            x = extract_file(self.http, ref.url, ref.kind, lambda: self._refresh_url(ref), self.cfg.max_pdf_mb * 1024 * 1024)
+            save(x.size, x.status, x.error, x.sections)
+            if x.status not in (TOO_LARGE, INVALID):
+                st.files_indexed += 1
+                self.progress(f"색인: {ref.name} ({len(x.sections)}개 구간, {x.status})")
         except NotionError:
             raise
         except Exception as e:  # noqa: BLE001 - 파일 하나의 실패로 전체 색인을 멈추지 않는다

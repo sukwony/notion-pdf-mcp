@@ -1,4 +1,4 @@
-"""HTTP Range 요청으로 원격 파일의 필요한 바이트만 읽는 파일 객체 (docs/adr/0001).
+"""서명 URL 요청과, HTTP Range 요청으로 원격 파일의 필요한 바이트만 읽는 파일 객체 (docs/adr/0001).
 
 zipfile 은 파일 끝의 central directory 를 먼저 읽고 필요한 파트만 찾아 읽으므로,
 큰 Office 파일도 텍스트 XML 부분만 내려받는다.
@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import io
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 import httpx
 
-from .extract import InvalidFile, TooLarge
+from .errors import InvalidFile, TooLarge
 
 MIN_BLOCK = 64 * 1024
 MAX_BLOCK = 8 * 1024 * 1024
@@ -20,6 +21,25 @@ MAX_BLOCK = 8 * 1024 * 1024
 MERGE_GAP = 1024 * 1024
 MAX_MERGED = 8 * 1024 * 1024  # 합친 구간 하나의 최대 크기(사이사이 미디어를 함께 받는 양을 제한)
 _CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
+
+
+@contextmanager
+def get_signed(http: httpx.Client, url: str, refresh: Callable[[], str | None],
+               headers: dict[str, str] | None = None) -> Iterator[tuple[httpx.Response, str]]:
+    """서명 URL 에 GET 요청을 보내 (응답, 사용한 URL) 을 돌려준다.
+
+    서명 URL 이 만료되면(400·403) refresh() 로 새 URL 을 받아 한 번 다시 요청한다. 새 URL 을 받지 못하거나
+    다시 요청해도 실패하면 그 응답을 그대로 돌려주므로, 호출자가 상태 코드를 확인한다.
+    """
+    for attempt in range(2):
+        with http.stream("GET", url, headers=headers) as r:
+            if r.status_code in (400, 403) and attempt == 0:
+                new = refresh()
+                if new:
+                    url = new
+                    continue
+            yield r, url
+            return
 
 
 class RangeFile:
@@ -45,25 +65,18 @@ class RangeFile:
 
     # ---- HTTP ----
     def _get(self, range_header: str) -> tuple[int, dict, bytes]:
-        for attempt in range(2):
-            with self.http.stream("GET", self.url, headers={"Range": range_header}) as r:
-                if r.status_code in (400, 403) and attempt == 0:
-                    new = self.refresh()
-                    if new:
-                        self.url = new
-                        continue
-                if r.status_code == 416:
-                    raise InvalidFile("빈 파일입니다.")
-                r.raise_for_status()
-                self.requests += 1
-                buf = bytearray()
-                for chunk in r.iter_bytes():
-                    buf += chunk
-                    if r.status_code == 200 and len(buf) > self.max_full_bytes:
-                        raise TooLarge(f"Range 미지원 서버에서 {self.max_full_bytes // (1024 * 1024)}MB 초과")
-                self.transferred += len(buf)
-                return r.status_code, dict(r.headers), bytes(buf)
-        raise RuntimeError("다운로드 URL 을 갱신하지 못했습니다.")
+        with get_signed(self.http, self.url, self.refresh, {"Range": range_header}) as (r, self.url):
+            if r.status_code == 416:
+                raise InvalidFile("빈 파일입니다.")
+            r.raise_for_status()
+            self.requests += 1
+            buf = bytearray()
+            for chunk in r.iter_bytes():
+                buf += chunk
+                if r.status_code == 200 and len(buf) > self.max_full_bytes:
+                    raise TooLarge(f"Range 미지원 서버에서 {self.max_full_bytes // (1024 * 1024)}MB 초과")
+            self.transferred += len(buf)
+            return r.status_code, dict(r.headers), bytes(buf)
 
     def _open(self) -> int:
         status, headers, data = self._get(f"bytes=-{MIN_BLOCK}")

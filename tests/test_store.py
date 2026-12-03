@@ -55,7 +55,7 @@ def test_office_sections_keep_lines_and_labels(tmp_path):
     s = Store(db_path())
     s.upsert_page("p1", "예산 페이지", "https://notion.so/p1", "workspace", None, "2026-01-01T00:00:00.000Z", 1)
     s.save_file("x1", "p1", "b1", None, "예산.xlsx", "xlsx", 10, "ok", None,
-                [("시트 원가 1–2행", "[원가]\n항목\t설명   여러  칸\n예비비\t매출액의 약 3%"),
+                [("시트 원가 1–2행", "[원가]\n항목\t설명 여러 칸\n예비비\t매출액의 약 3%"),
                  ("시트 인건비", "[인건비]\n이름\t등급")], 1)
     hit = s.search("예비비 매출액")[0]
     assert (hit.kind, hit.section, hit.section_label, hit.section_count) == ("xlsx", 1, "시트 원가 1–2행", 2)

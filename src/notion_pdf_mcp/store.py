@@ -93,7 +93,6 @@ END;
 """
 
 _WS = re.compile(r"\s+")
-_LINE_WS = re.compile(r"[^\S\t\n]+")  # 탭·줄바꿈을 뺀 공백
 
 # 이전 버전 DB 에 없는 열. SCHEMA 의 CREATE TABLE IF NOT EXISTS 는 기존 표에 열을 추가하지 않는다.
 _ADDED_COLUMNS = [
@@ -104,6 +103,7 @@ _ADDED_COLUMNS = [
 
 
 # 제어 문자(NUL 등)와 소프트 하이픈. NUL 이 있으면 LIKE 비교가 그 뒤를 보지 못하고 FTS 구문 오류가 난다.
+# extract.py 의 _CTRL(저장할 구간 텍스트 정규화)과 같은 문자 집합이다. 바꾸면 함께 바꾼다.
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\xad]")
 
 
@@ -121,16 +121,6 @@ def _legacy_compact(s: str) -> str:
 def term_forms(term: str) -> list[str]:
     """검색어 하나를 비교할 형태들. 이전 버전이 저장한 구간(NFKC 미적용)도 찾도록 두 형태를 모두 쓴다."""
     return [t for t in dict.fromkeys((compact(term), _legacy_compact(term))) if t]
-
-
-def normalize_text(s: str) -> str:
-    return _WS.sub(" ", _CTRL.sub("", s)).strip()
-
-
-def normalize_lines(s: str) -> str:
-    """Office 텍스트용: 줄(문단·행)과 탭(셀 구분)은 유지하고 나머지 공백만 줄인다."""
-    s = _CTRL.sub("", s)
-    return "\n".join(x for x in (_LINE_WS.sub(" ", line).strip() for line in s.split("\n")) if x)
 
 
 def section_label(page_no: int, label: str | None) -> str:
@@ -290,7 +280,7 @@ class Store:
     def save_file(self, file_id: str, page_id: str, block_id: str | None, prop: str | None, name: str,
                   kind: str | None, size: int | None, status: str, error: str | None,
                   sections: list[tuple[str | None, str]] | None, run: int) -> None:
-        """sections: (구간 표시 이름, 텍스트) 목록. PDF 는 표시 이름이 None."""
+        """sections: (구간 표시 이름, 텍스트) 목록. 텍스트는 정규화된 형태로 받아 그대로 저장한다(extract.py). PDF 는 표시 이름이 None."""
         with self.db:
             self.db.execute("BEGIN")
             self.db.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
@@ -300,8 +290,7 @@ class Store:
                 (file_id, page_id, block_id, prop, name, kind, size, len(sections) if sections else None,
                  status, error, now_iso(), run),
             )
-            for i, (label, t) in enumerate(sections or [], start=1):
-                text = normalize_text(t) if kind == "pdf" else normalize_lines(t)
+            for i, (label, text) in enumerate(sections or [], start=1):
                 c = compact(text)
                 if c:
                     self.db.execute("INSERT INTO chunks(file_id,page_no,label,text,compact) VALUES (?,?,?,?,?)",

@@ -1,26 +1,35 @@
-"""색인 대상 파일 형식 판별과 PDF 텍스트 추출 (PyMuPDF). Office 형식은 office.py."""
+"""색인 대상 파일 추출: 첨부 파일 URL 과 형식을 받아 구간 목록과 처리 상태를 돌려준다.
+
+- PDF 는 전체를 내려받아 PyMuPDF 로 쪽마다 추출한다(pdf.py).
+- Office 파일은 Range 요청으로 텍스트 XML 만 받아 추출한다(office.py, remote.py, docs/adr/0001).
+- 서명 URL 이 만료되면 호출자가 준 refresh() 로 새 URL 을 받아 한 번 다시 요청한다.
+- 다시 시도해도 같은 결과(ok·no_text·too_large·invalid)는 처리 상태로 돌려주고,
+  일시적 오류(네트워크·HTTP 오류 등)는 예외로 낸다.
+- 구간 텍스트는 저장할 형태로 정규화해서 돌려준다.
+"""
 
 from __future__ import annotations
 
-import pymupdf
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
 
-pymupdf.TOOLS.mupdf_display_errors(False)
+import httpx
 
-# 합자(ﬁ 등)를 보통 글자로 풀어 "profile" 같은 영어 단어도 검색되게 한다.
-_TEXT_FLAGS = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES
+from .errors import InvalidFile, TooLarge
+from .office import extract_office
+from .office import has_text as office_has_text
+from .pdf import extract_pages, has_text_layer
+from .remote import RangeFile, get_signed
+from .store import INVALID, NO_TEXT, OK, TOO_LARGE
 
-MIN_CHARS_PER_PAGE = 15  # 이보다 적으면 스캔본(텍스트 레이어 없음)으로 본다
-
-# 형식을 추가하면 crawler.SCAN_VERSION 도 올린다. 그래야 바뀌지 않은 페이지의 unsupported 파일도 다시 처리한다.
 KINDS = {".pdf": "pdf", ".docx": "docx", ".pptx": "pptx", ".xlsx": "xlsx"}
 
-
-class InvalidFile(ValueError):
-    """확장자와 실제 내용이 다른 파일(DRM·암호가 걸린 Office 파일 포함)."""
-
-
-class TooLarge(ValueError):
-    pass
+_WS = re.compile(r"\s+")
+_LINE_WS = re.compile(r"[^\S\t\n]+")  # 탭·줄바꿈을 뺀 공백
+# 제어 문자(NUL 등)와 소프트 하이픈. NUL 이 있으면 LIKE 비교가 그 뒤를 보지 못하고 FTS 구문 오류가 난다.
+# store.py 의 _CTRL(검색용 compact)과 같은 문자 집합이다. 바꾸면 함께 바꾼다.
+_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\xad]")
 
 
 def kind_of(*names: str) -> str | None:
@@ -33,23 +42,67 @@ def kind_of(*names: str) -> str | None:
     return None
 
 
-def extract_pages(data: bytes) -> list[str]:
-    # PDF 리더는 첫 1024바이트 안의 머리말(%PDF) 앞에 다른 바이트(BOM 등)가 있어도 연다.
-    if b"%PDF" not in data[:1024]:
-        raise InvalidFile("PDF 파일이 아닙니다.")
+@dataclass
+class Extraction:
+    status: str  # 처리 상태: ok | no_text | too_large | invalid
+    sections: list[tuple[str | None, str]]  # (구간 표시 이름, 텍스트). PDF 는 표시 이름이 None
+    size: int | None = None
+    error: str | None = None  # 처리 상태의 설명(ok 이면 None)
+
+
+def extract_file(http: httpx.Client, url: str, kind: str, refresh: Callable[[], str | None],
+                 max_bytes: int) -> Extraction:
+    """색인 대상 파일 하나를 추출한다. max_bytes 는 PDF(와 Range 미지원 서버의 Office 파일)의 크기 상한."""
     try:
-        doc = pymupdf.open(stream=data, filetype="pdf")
-    except pymupdf.FileDataError as e:
-        raise InvalidFile(f"PDF 를 열지 못했습니다(손상된 파일): {e}") from e
-    with doc:
-        if doc.needs_pass:
-            # 다시 받아도 같으므로 영구 실패(invalid)로 기록한다. 일시적 오류(error)만 다음 실행에 다시 시도한다.
-            raise InvalidFile("암호가 걸린 PDF 입니다.")
-        return [p.get_text("text", flags=_TEXT_FLAGS) for p in doc]
+        if kind == "pdf":
+            return _pdf(http, url, refresh, max_bytes)
+        return _office(http, url, kind, refresh, max_bytes)
+    except TooLarge as e:
+        return Extraction(TOO_LARGE, [], error=str(e))
+    except InvalidFile as e:
+        return Extraction(INVALID, [], error=str(e))
 
 
-def has_text_layer(pages: list[str]) -> bool:
-    if not pages:
-        return False
-    chars = sum(len("".join(p.split())) for p in pages)
-    return chars >= MIN_CHARS_PER_PAGE * max(1, len(pages)) * 0.3
+def _pdf(http: httpx.Client, url: str, refresh: Callable[[], str | None], max_bytes: int) -> Extraction:
+    with get_signed(http, url, refresh) as (r, _):
+        r.raise_for_status()
+        size = int(r.headers.get("content-length") or 0) or None
+        if size and size > max_bytes:
+            return _too_large(size, max_bytes)
+        buf = bytearray()
+        for chunk in r.iter_bytes():
+            buf += chunk
+            if len(buf) > max_bytes:
+                return _too_large(len(buf), max_bytes)
+    pages = extract_pages(bytes(buf))
+    sections = [(None, _normalize_text(p)) for p in pages]
+    if has_text_layer(pages):
+        return Extraction(OK, sections, len(buf))
+    return Extraction(NO_TEXT, sections, len(buf), "텍스트 레이어 없음(스캔본 추정)")
+
+
+def _too_large(size: int, max_bytes: int) -> Extraction:
+    return Extraction(TOO_LARGE, [], size, f"{max_bytes // (1024 * 1024)}MB 초과")
+
+
+def _office(http: httpx.Client, url: str, kind: str, refresh: Callable[[], str | None], max_bytes: int) -> Extraction:
+    f = RangeFile(http, url, refresh, max_bytes)
+    try:
+        found = extract_office(f, kind)
+    finally:
+        f.close()
+    sections = [(s.label, _normalize_lines(s.text)) for s in found]
+    if office_has_text(found):
+        return Extraction(OK, sections, f.size)
+    return Extraction(NO_TEXT, sections, f.size, "추출한 텍스트가 거의 없음")
+
+
+def _normalize_text(s: str) -> str:
+    """PDF 텍스트용: 줄바꿈을 포함한 연속 공백을 한 칸으로 줄인다."""
+    return _WS.sub(" ", _CTRL.sub("", s)).strip()
+
+
+def _normalize_lines(s: str) -> str:
+    """Office 텍스트용: 줄(문단·행)과 탭(셀 구분)은 유지하고 나머지 공백만 줄인다."""
+    s = _CTRL.sub("", s)
+    return "\n".join(x for x in (_LINE_WS.sub(" ", line).strip() for line in s.split("\n")) if x)

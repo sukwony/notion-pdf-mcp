@@ -16,7 +16,7 @@ import zlib
 from dataclasses import dataclass
 from typing import BinaryIO
 
-from .extract import InvalidFile, TooLarge
+from .errors import InvalidFile, TooLarge
 
 OFFICE_KINDS = ("docx", "pptx", "xlsx")
 MAX_TEXT_XML_BYTES = 50 * 1024 * 1024  # 압축을 푼 텍스트 XML 합계 상한(zip bomb 방지)
