@@ -295,6 +295,12 @@ def test_migrates_previous_schema(tmp_path):
 
 
 # ---- 리뷰 반영 ----
+def later(hours):
+    """지금부터 hours 시간 뒤를 돌려주는 시계(error 재시도 간격 확인용)."""
+    from datetime import datetime, timedelta, timezone
+    return lambda: datetime.now(timezone.utc) + timedelta(hours=hours)
+
+
 def test_transient_error_retried_on_unchanged_page(tmp_path):
     n, store, idx, downloads = setup(tmp_path)
     good = idx.http
@@ -357,7 +363,6 @@ def test_kind_from_url_name_over_display_name():
 
 
 def test_incremental_run_retries_error_files_after_interval(tmp_path):
-    from notion_pdf_mcp import crawler
     n, store, idx, downloads = setup(tmp_path)
     good = idx.http
     idx.http = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
@@ -366,7 +371,7 @@ def test_incremental_run_retries_error_files_after_interval(tmp_path):
     idx.http = good
     idx.run(full=False)  # 마지막 시도 직후에는 다시 받지 않는다
     assert store.file(FID1)["status"] == "error"
-    store.db.execute("UPDATE files SET indexed_at='2000-01-01T00:00:00Z' WHERE status='error'")
+    idx.clock = later(hours=13)
     st = idx.run(full=False)
     assert st.mode == "incremental" and store.file(FID1)["status"] == "ok"
     assert store.search("계약서 본문")
@@ -379,7 +384,7 @@ def test_error_retry_of_deleted_page_waits_for_interval(tmp_path):
     idx.run(full=True)
     idx.http = good
     n.pages = n.pages[1:]  # p1 삭제
-    store.db.execute("UPDATE files SET indexed_at='2000-01-01T00:00:00Z' WHERE status='error'")
+    idx.clock = later(hours=13)
     assert idx.run(full=False).errors  # 한 번 시도한다
     assert not idx.run(full=False).errors  # 12시간 안에는 다시 시도하지 않는다
     idx.run(full=True)

@@ -29,7 +29,7 @@ from .notion import Notion, NotionError
 from .office import extract_office
 from .office import has_text as office_has_text
 from .remote import RangeFile
-from .store import Store, now_iso
+from .store import ERROR, INVALID, NO_TEXT, OK, TOO_LARGE, Store, now_iso
 
 log = logging.getLogger("notion_pdf_mcp")
 
@@ -38,9 +38,6 @@ WATERMARK_MARGIN = timedelta(hours=1)
 # 이 버전으로 전체 색인을 마칠 때까지는 증분 대신 전체 색인을 실행한다.
 # 1: 모든 첨부 파일 기록, Office 파일 색인
 SCAN_VERSION = 1
-# 이 상태의 파일은 다시 처리하지 않는다(unsupported 는 형식이 색인 대상이 되면 다시 처리).
-ERROR_RETRY_HOURS = 12  # 일시적 오류(error) 파일을 다시 시도하는 최소 간격
-DONE_STATUSES = ("ok", "no_text", "too_large", "invalid", "unsupported")
 
 
 @dataclass
@@ -146,12 +143,14 @@ def attachments_in_properties(page: dict) -> list[FileRef]:
 
 class Indexer:
     def __init__(self, notion: Notion, store: Store, settings: Settings,
-                 http: httpx.Client | None = None, progress: Callable[[str], None] | None = None):
+                 http: httpx.Client | None = None, progress: Callable[[str], None] | None = None,
+                 clock: Callable[[], datetime] | None = None):
         self.n = notion
         self.s = store
         self.cfg = settings
         self.http = http or httpx.Client(timeout=120, follow_redirects=True)
         self.progress = progress or (lambda msg: log.info(msg))
+        self.clock = clock or (lambda: datetime.now(timezone.utc))  # error 재시도 간격 판단용
 
     # ---- 페이지 블록 스캔 ----
     def walk_blocks(self, block_id: str, page_id: str, failed: list[str] | None = None) -> Iterator[FileRef]:
@@ -218,7 +217,8 @@ class Indexer:
         return any(x in self.cfg.exclude_page_ids for x in self.resolve_ancestors(page_id))
 
     # ---- 파일 처리 ----
-    def _download(self, ref: FileRef) -> tuple[bytes | None, int | None, str | None]:
+    def _download(self, ref: FileRef) -> tuple[bytes | None, int | None, bool]:
+        """(내용, 크기, 크기 상한 초과 여부)."""
         limit = self.cfg.max_pdf_mb * 1024 * 1024
         url = ref.url
         for attempt in range(2):
@@ -230,13 +230,13 @@ class Indexer:
                 r.raise_for_status()
                 size = int(r.headers.get("content-length") or 0) or None
                 if size and size > limit:
-                    return None, size, "too_large"
+                    return None, size, True
                 buf = bytearray()
                 for chunk in r.iter_bytes():
                     buf += chunk
                     if len(buf) > limit:
-                        return None, len(buf), "too_large"
-                return bytes(buf), len(buf), None
+                        return None, len(buf), True
+                return bytes(buf), len(buf), False
         raise RuntimeError("다운로드 URL 을 갱신하지 못했습니다.")
 
     def _refresh_url(self, ref: FileRef) -> str | None:
@@ -252,12 +252,12 @@ class Indexer:
     def _extract(self, ref: FileRef) -> tuple[list[tuple[str | None, str]], int | None, str, str | None]:
         """(구간 목록, 크기, 상태, 오류 설명). 크기 초과는 TooLarge, 형식 불일치는 InvalidFile 을 낸다."""
         if ref.kind == "pdf":
-            data, size, skip = self._download(ref)
-            if skip:
+            data, size, too_large = self._download(ref)
+            if too_large:
                 raise TooLarge(f"{self.cfg.max_pdf_mb}MB 초과", size)
             pages = extract_pages(data)
             ok = has_text_layer(pages)
-            return [(None, p) for p in pages], size, ("ok" if ok else "no_text"), \
+            return [(None, p) for p in pages], size, (OK if ok else NO_TEXT), \
                 (None if ok else "텍스트 레이어 없음(스캔본 추정)")
         f = RangeFile(self.http, ref.url, lambda: self._refresh_url(ref), self.cfg.max_pdf_mb * 1024 * 1024)
         try:
@@ -265,26 +265,17 @@ class Indexer:
         finally:
             f.close()
         ok = office_has_text(sections)
-        return [(s.label, s.text) for s in sections], f.size, ("ok" if ok else "no_text"), \
+        return [(s.label, s.text) for s in sections], f.size, (OK if ok else NO_TEXT), \
             (None if ok else "추출한 텍스트가 거의 없음")
 
     def process_file(self, ref: FileRef, run: int, st: RunStats) -> bool:
         """파일 하나를 처리한다. 일시적 오류(error)로 끝나면 False."""
         st.files_seen += 1
-        old = self.s.file(ref.file_id)
-        excluded = self.excluded(ref.page_id)
+        if not self.s.begin_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name, ref.kind,
+                                 self.excluded(ref.page_id), run):
+            return True
         save = lambda *a: self.s.save_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name,  # noqa: E731
                                            ref.kind, *a, run)
-        if old is not None and not excluded and old["status"] in DONE_STATUSES \
-                and not (old["status"] == "unsupported" and ref.kind):
-            self.s.touch_file(ref.file_id, ref.page_id, ref.block_id, ref.prop, ref.name, run)
-            return True
-        if excluded:
-            save(None, "excluded", None, None)
-            return True
-        if ref.kind is None:
-            save(None, "unsupported", None, None)
-            return True
         try:
             sections, size, status, error = self._extract(ref)
             save(size, status, error, sections)
@@ -292,14 +283,14 @@ class Indexer:
             self.progress(f"색인: {ref.name} ({len(sections)}개 구간, {status})")
         except TooLarge as e:
             size = e.args[1] if len(e.args) > 1 else None
-            save(size, "too_large", str(e.args[0]), None)
+            save(size, TOO_LARGE, str(e.args[0]), None)
         except InvalidFile as e:
-            save(None, "invalid", str(e), None)
+            save(None, INVALID, str(e), None)
         except NotionError:
             raise
         except Exception as e:  # noqa: BLE001 - 파일 하나의 실패로 전체 색인을 멈추지 않는다
             st.file_errors += 1
-            save(None, "error", f"{type(e).__name__}: {e}"[:500], None)
+            save(None, ERROR, f"{type(e).__name__}: {e}"[:500], None)
             log.warning("파일 처리 실패 %s: %s", ref.name, e)
             return False
         return True
@@ -321,15 +312,7 @@ class Indexer:
                 continue
             current.add(ref.file_id)
             all_ok &= self.process_file(ref, run, st)
-        # 페이지에서 빠진 첨부 파일은 바로 삭제한다. 읽지 못한 블록이 있으면 그 안의 파일일 수 있으므로
-        # 삭제하지 않고 이번 실행에서 본 것으로 기록한다(전체 색인의 prune 에서 지우지 않도록).
-        for fid in self.s.files_of_page(pid):
-            if fid in current:
-                continue
-            if failed:
-                self.s.db.execute("UPDATE files SET seen_run=? WHERE file_id=?", (run, fid))
-            else:
-                self.s.delete_file(fid)
+        self.s.sync_page_files(pid, current, run, complete=not failed)
         # 일시적 오류로 끝난 파일이 있거나 읽지 못한 블록이 있으면 스캔 완료로 기록하지 않는다.
         # 전체 색인은 이 페이지를 다시 스캔한다. 증분 색인은 오류 파일이 있는 페이지만 _retry_error_pages 에서
         # 다시 시도하므로, 읽지 못한 블록만 있는 페이지는 페이지가 수정되거나 다음 전체 색인 때 다시 본다.
@@ -347,22 +330,17 @@ class Indexer:
             if e.status in (401,):
                 raise
             # 404 등: 스캔 도중 권한·삭제가 바뀐 페이지. 기존 파일을 유지하고 다음 실행에 다시 본다.
-            self.s.db.execute("UPDATE files SET seen_run=? WHERE page_id=?", (run, pid))
+            self.s.keep_page_files(pid, run)
             st.errors.append(f"page {pid}: {e}")
 
     def _retry_error_pages(self, run: int, st: RunStats) -> None:
         """일시적 오류(error)로 끝난 파일이 있는 페이지를 다시 스캔한다.
 
         증분 색인은 최근 수정된 페이지까지만 보므로, 바뀌지 않은 페이지의 오류 파일은 여기서 다시 시도한다.
-        같은 오류가 반복되는 파일을 매번 내려받지 않도록 마지막 시도 후 ERROR_RETRY_HOURS 가 지난 것만 본다.
+        같은 오류가 반복되는 파일을 매번 내려받지 않도록 시도 간격은 Store.claim_error_retry_pages 가 정한다.
+        삭제됐거나(404) 휴지통에 있는 페이지의 파일은 다음 전체 색인에서 정리된다.
         """
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=ERROR_RETRY_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        pids = [r[0] for r in self.s.db.execute(
-            "SELECT DISTINCT page_id FROM files WHERE status='error' AND indexed_at < ?", (cutoff,))]
-        for pid in pids:
-            # 시도 시각을 먼저 기록한다. 페이지가 삭제됐거나(404) 휴지통에 있어도 ERROR_RETRY_HOURS 뒤에만 다시 본다
-            # (그런 페이지의 파일은 다음 전체 색인에서 정리된다).
-            self.s.db.execute("UPDATE files SET indexed_at=? WHERE page_id=? AND status='error'", (now_iso(), pid))
+        for pid in self.s.claim_error_retry_pages(self.clock()):
             try:
                 page = self.n.page(pid)
             except NotionError as e:
@@ -427,7 +405,7 @@ class Indexer:
                 if (not rescan and prev is not None and prev["scanned_edited"] == edited
                         and prev["scan_version"] >= SCAN_VERSION):
                     # 바뀌지 않은 페이지: 파일만 "보았음"으로 표시한다.
-                    self.s.db.execute("UPDATE files SET seen_run=? WHERE page_id=?", (run, pid))
+                    self.s.keep_page_files(pid, run)
                 else:
                     self._scan_keeping_files_on_error(page, run, st)
                 # 건너뛴 페이지도 진행 상황에 포함한다(재개한 실행이 오래 건너뛰는 동안 index_status 가 멈춰 보이지 않도록).

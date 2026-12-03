@@ -132,3 +132,89 @@ def test_finds_chunks_stored_by_previous_version(tmp_path):
     for q in ("㈜가나다", "①", "ＡＩ모델", "㎡"):  # 이전 버전에서 찾던 검색어
         assert [h.file_id for h in s.search(q)] == ["f1"], q
     assert "**㈜가나다**" in s.search("㈜가나다")[0].snippet
+
+
+# ---- 첨부 파일 처리 상태 규칙 ----
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from notion_pdf_mcp.store import ERROR, EXCLUDED, INVALID, OK, UNSUPPORTED  # noqa: E402
+
+
+def _begin(s, fid, kind="pdf", excluded=False, run=2, page="p1", name="a.pdf"):
+    return s.begin_file(fid, page, "b", None, name, kind, excluded, run)
+
+
+def test_begin_file_decides_what_to_extract(tmp_path):
+    s = Store(tmp_path / "t.db")
+    assert _begin(s, "new") is True  # 처음 보는 색인 대상 파일
+    assert s.file("new") is None  # 추출 결과를 저장하기 전에는 기록하지 않는다
+    assert _begin(s, "hwp", kind=None) is False
+    assert s.file("hwp")["status"] == UNSUPPORTED
+    assert _begin(s, "hwp", kind="docx") is True  # 형식이 색인 대상이 되면 다시 추출
+    for status in (OK, INVALID):
+        s.save_file(status, "p1", "b", None, "a.pdf", "pdf", 1, status, None, [(None, f"{status} 파일 본문")], 1)
+        assert _begin(s, status, run=3, page="p2", name="새 이름.pdf") is False
+        row = s.file(status)
+        assert (row["seen_run"], row["page_id"], row["name"]) == (3, "p2", "새 이름.pdf")
+    assert s.search("ok 파일 본문")  # 구간을 지우지 않는다
+    s.save_file("err", "p1", "b", None, "a.pdf", "pdf", 1, ERROR, "503", None, 1)
+    assert _begin(s, "err") is True  # error 는 다시 추출
+
+
+def test_begin_file_excluded_drops_sections(tmp_path):
+    s = _store(tmp_path)
+    assert _begin(s, "f1", excluded=True) is False
+    assert s.file("f1")["status"] == EXCLUDED and s.search("대출") == []
+    assert _begin(s, "f1") is True  # 제외 목록에서 빠지면 다시 추출
+    assert _begin(s, "x", kind=None, excluded=True) is False
+    assert s.file("x")["status"] == EXCLUDED  # 색인 대상이 아닌 형식이어도 excluded 를 우선한다
+
+
+def test_sync_page_files_keeps_missing_files_when_scan_incomplete(tmp_path):
+    s = _store(tmp_path)
+    s.save_file("f2", "p1", "b2", None, "b.pdf", "pdf", 1, OK, None, [(None, "둘째 파일 본문")], 1)
+    s.save_file("other", "p2", "b", None, "c.pdf", "pdf", 1, OK, None, [(None, "다른 페이지")], 1)
+    s.sync_page_files("p1", {"f2"}, run=2, complete=False)
+    assert s.file("f1")["seen_run"] == 2  # 읽지 못한 블록 안에 있을 수 있으므로 유지
+    assert s.file("other")["seen_run"] == 1  # 다른 페이지의 파일은 건드리지 않는다
+    s.prune(2)  # 이번 실행에서 기록되지 않은 파일(f2: 처리 결과를 저장하지 않음, other)은 정리된다
+    assert s.file("f1") is not None and s.file("f2") is None and s.file("other") is None
+    s.save_file("f3", "p1", "b3", None, "d.pdf", "pdf", 1, OK, None, [(None, "셋째")], 3)
+    s.save_file("q", "p2", "b", None, "q.pdf", "pdf", 1, OK, None, [(None, "다른 페이지")], 3)
+    s.sync_page_files("p1", {"f3"}, run=3, complete=True)
+    assert s.file("f1") is None  # 페이지에서 빠진 파일은 바로 지운다
+    assert s.file("f3") is not None and s.file("q") is not None
+
+
+def test_keep_page_files_protects_from_prune(tmp_path):
+    s = _store(tmp_path)
+    s.save_file("other", "p2", "b", None, "c.pdf", "pdf", 1, OK, None, None, 1)
+    s.keep_page_files("p1", 5)
+    assert s.prune(5)[0] == 1  # 다른 페이지의 파일만 정리된다
+    assert s.file("f1") is not None and s.file("other") is None
+
+
+def test_claim_error_retry_pages_waits_for_interval(tmp_path):
+    s = Store(tmp_path / "t.db")
+    s.save_file("e1", "p1", "b", None, "a.pdf", "pdf", None, ERROR, "503", None, 1)
+    s.save_file("ok", "p2", "b", None, "b.pdf", "pdf", 1, OK, None, None, 1)
+    now = datetime.now(timezone.utc)
+    assert list(s.claim_error_retry_pages(now)) == []  # 방금 실패했다
+    t = now + timedelta(hours=13)
+    assert list(s.claim_error_retry_pages(t)) == ["p1"]
+    assert list(s.claim_error_retry_pages(t + timedelta(hours=1))) == []  # 시도 시각이 갱신되었다
+    assert list(s.claim_error_retry_pages(t + timedelta(hours=13))) == ["p1"]
+
+
+def test_claim_error_retry_pages_stamps_only_claimed_page_errors(tmp_path):
+    s = Store(tmp_path / "t.db")
+    for fid, pid in (("e1", "p1"), ("e2", "p2")):
+        s.save_file(fid, pid, "b", None, "a.pdf", "pdf", None, ERROR, "503", None, 1)
+    s.save_file("ok1", "p1", "b", None, "b.pdf", "pdf", 1, OK, None, None, 1)
+    ok_at = s.file("ok1")["indexed_at"]
+    t = datetime.now(timezone.utc) + timedelta(hours=13)
+    it = s.claim_error_retry_pages(t)
+    first = next(it)
+    del it  # 실행이 중간에 끝났다
+    assert s.file("ok1")["indexed_at"] == ok_at  # error 파일만 시도 시각을 기록한다
+    assert list(s.claim_error_retry_pages(t)) == [p for p in ("p1", "p2") if p != first]

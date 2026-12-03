@@ -13,8 +13,23 @@ import re
 import sqlite3
 import time
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+# 처리 상태(GLOSSARY.md). files.status 에 저장하는 값이다.
+OK = "ok"
+NO_TEXT = "no_text"
+TOO_LARGE = "too_large"
+INVALID = "invalid"
+UNSUPPORTED = "unsupported"
+ERROR = "error"
+EXCLUDED = "excluded"
+# 영구 결과: 다시 처리해도 같으므로 다시 처리하지 않는다. 단 unsupported 는 형식이 색인 대상이 되면 다시 처리한다
+# (docs/adr/0002). error 는 ERROR_RETRY_HOURS 뒤에, excluded 는 첨부 파일을 다시 볼 때마다 다시 판단한다.
+FINAL_STATUSES = (OK, NO_TEXT, TOO_LARGE, INVALID, UNSUPPORTED)
+ERROR_RETRY_HOURS = 12  # 일시적 오류(error) 파일을 다시 시도하는 최소 간격
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -49,7 +64,7 @@ CREATE TABLE IF NOT EXISTS files (
     kind TEXT,                 -- pdf | docx | pptx | xlsx, 색인 대상이 아니면 NULL
     size INTEGER,
     page_count INTEGER,        -- 구간 수
-    status TEXT,               -- ok | no_text | too_large | invalid | unsupported | error | excluded
+    status TEXT,               -- 처리 상태(위의 OK 등 상수)
     error TEXT,
     indexed_at TEXT,
     seen_run INTEGER
@@ -126,6 +141,10 @@ def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 @dataclass
 class Hit:
     file_id: str
@@ -166,7 +185,7 @@ class Store:
                         self.db.execute("UPDATE files SET kind='pdf'")  # 이전 버전은 PDF 만 기록했다
         # 이전 버전의 not_pdf → invalid. 바꿀 행이 있을 때만 쓴다(MCP 조회마다 쓰기 잠금을 잡지 않도록).
         if self.db.execute("SELECT 1 FROM files WHERE status='not_pdf' LIMIT 1").fetchone():
-            self.db.execute("UPDATE files SET status='invalid' WHERE status='not_pdf'")
+            self.db.execute("UPDATE files SET status=? WHERE status='not_pdf'", (INVALID,))
 
     # ---- meta ----
     def get_meta(self, key: str) -> str | None:
@@ -208,15 +227,64 @@ class Store:
     def file(self, file_id: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM files WHERE file_id=?", (file_id,)).fetchone()
 
-    def files_of_page(self, pid: str) -> list[str]:
-        return [r[0] for r in self.db.execute("SELECT file_id FROM files WHERE page_id=?", (pid,))]
+    def begin_file(self, file_id: str, page_id: str, block_id: str | None, prop: str | None, name: str,
+                   kind: str | None, excluded: bool, run: int) -> bool:
+        """스캔한 페이지에서 찾은 첨부 파일을 기록하고, 본문을 추출해야 하면 True 를 돌려준다.
 
-    def touch_file(self, file_id: str, page_id: str, block_id: str | None, prop: str | None,
-                   name: str, run: int) -> None:
-        self.db.execute(
-            "UPDATE files SET page_id=?, block_id=?, property=?, name=?, seen_run=? WHERE file_id=?",
-            (page_id, block_id, prop, name, run, file_id),
-        )
+        True 면 호출자가 추출한 뒤 결과를 save_file 로 기록해야 한다(그 전에는 이번 실행에서 본 것으로 기록되지 않는다).
+        False 면 여기서 기록을 마쳤다:
+        - 영구 결과로 끝난 파일은 위치·이름만 갱신한다. unsupported 인데 형식(kind)이 생겼으면 다시 추출한다.
+        - 제외 목록에 포함된 페이지(하위 페이지 포함)의 파일(excluded=True)은 excluded 로 기록하고 기존 구간을 지운다.
+          색인 대상이 아닌 형식이어도 excluded 를 우선한다.
+        - 색인 대상이 아닌 형식(kind=None)은 내려받지 않고 unsupported 로 기록한다(docs/adr/0002).
+        """
+        old = self.file(file_id)
+        if old is not None and not excluded and old["status"] in FINAL_STATUSES \
+                and not (old["status"] == UNSUPPORTED and kind):
+            self.db.execute(
+                "UPDATE files SET page_id=?, block_id=?, property=?, name=?, seen_run=? WHERE file_id=?",
+                (page_id, block_id, prop, name, run, file_id),
+            )
+            return False
+        if excluded or kind is None:
+            self.save_file(file_id, page_id, block_id, prop, name, kind, None,
+                           EXCLUDED if excluded else UNSUPPORTED, None, None, run)
+            return False
+        return True
+
+    def keep_page_files(self, page_id: str, run: int) -> None:
+        """페이지의 첨부 파일을 모두 이번 실행에서 본 것으로 기록한다(전체 색인의 prune 에서 지우지 않는다).
+        바뀌지 않아 다시 스캔하지 않은 페이지, 스캔하지 못한 페이지(404 등)에 쓴다."""
+        self.db.execute("UPDATE files SET seen_run=? WHERE page_id=?", (run, page_id))
+
+    def sync_page_files(self, page_id: str, present: set[str], run: int, complete: bool) -> None:
+        """스캔한 페이지에 더는 없는 첨부 파일(present 에 없는 기존 파일)을 정리한다.
+
+        complete=False(읽지 못한 블록이 있음)면 그 블록 안의 파일일 수 있으므로 지우지 않고 본 것으로 기록한다.
+        """
+        gone = [r[0] for r in self.db.execute("SELECT file_id FROM files WHERE page_id=?", (page_id,))
+                if r[0] not in present]
+        for fid in gone:
+            if complete:
+                self.delete_file(fid)
+            else:
+                self.db.execute("UPDATE files SET seen_run=? WHERE file_id=?", (run, fid))
+
+    def claim_error_retry_pages(self, now: datetime | None = None) -> Iterator[str]:
+        """일시적 오류(error) 파일이 있고 마지막 시도 후 ERROR_RETRY_HOURS 가 지난 페이지 id 를 하나씩 돌려준다.
+
+        돌려주기 직전에 그 페이지 error 파일의 시도 시각을 기록한다(now 에 호출 후 지난 시간을 더한 시각). 그래서 페이지를 다시 스캔하지 못해도
+        (삭제·휴지통 등) ERROR_RETRY_HOURS 뒤에만 다시 돌려주고, 실행이 중간에 끝나면 남은 페이지는 다음 실행에서 돌려준다.
+        """
+        now = now or datetime.now(timezone.utc)
+        cutoff = _iso(now - timedelta(hours=ERROR_RETRY_HOURS))
+        pids = [r[0] for r in self.db.execute(
+            "SELECT DISTINCT page_id FROM files WHERE status=? AND indexed_at < ?", (ERROR, cutoff))]
+        started = time.monotonic()
+        for pid in pids:
+            at = now + timedelta(seconds=time.monotonic() - started)
+            self.db.execute("UPDATE files SET indexed_at=? WHERE page_id=? AND status=?", (_iso(at), pid, ERROR))
+            yield pid
 
     def save_file(self, file_id: str, page_id: str, block_id: str | None, prop: str | None, name: str,
                   kind: str | None, size: int | None, status: str, error: str | None,
@@ -335,18 +403,18 @@ class Store:
                                  "GROUP BY kind, status"):
             by_kind.setdefault(kind, {})[status] = n
         ext_counts: dict[str, int] = {}
-        for (name,) in q("SELECT name FROM files WHERE status='unsupported'"):
+        for (name,) in self.db.execute("SELECT name FROM files WHERE status=?", (UNSUPPORTED,)):
             base = (name or "").strip().lower()
             ext = base.rsplit(".", 1)[1] if "." in base else ""
             ext = ext or "(확장자 없음)"
             ext = ext if len(ext) <= 10 else "(기타)"
             ext_counts[ext] = ext_counts.get(ext, 0) + 1
         top_ext = dict(sorted(ext_counts.items(), key=lambda kv: -kv[1])[:10])
-        problems = [dict(r) for r in q(
+        problems = [dict(r) for r in self.db.execute(
             "SELECT f.file_id, f.name, f.kind, f.status, f.error, p.title AS page_title, p.url AS page_url "
             "FROM files f LEFT JOIN pages p ON p.id=f.page_id "
-            "WHERE f.status NOT IN ('ok','excluded','unsupported') "
-            "ORDER BY f.indexed_at DESC LIMIT 50")]
+            "WHERE f.status NOT IN (?,?,?) "
+            "ORDER BY f.indexed_at DESC LIMIT 50", (OK, EXCLUDED, UNSUPPORTED))]
         meta = {r[0]: r[1] for r in q("SELECT key, value FROM meta WHERE key != 'running'")}
         return {
             "pages_known": q("SELECT count(*) FROM pages")[0][0],
