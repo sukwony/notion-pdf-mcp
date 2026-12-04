@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS containers (
     parent_id TEXT
 );
 
+-- page_id·block_id·property 는 대표 페이지(검색 결과에 표시하는 연결)다. 연결 전체는 file_refs 에 있다.
 CREATE TABLE IF NOT EXISTS files (
     file_id TEXT PRIMARY KEY,  -- Notion 업로드 파일 UUID (S3 경로 기준, 변하지 않음)
     page_id TEXT NOT NULL,
@@ -68,9 +69,24 @@ CREATE TABLE IF NOT EXISTS files (
     status TEXT,               -- 처리 상태(위의 OK 등 상수)
     error TEXT,
     indexed_at TEXT,
+    -- 어느 연결에서든 마지막으로 본 실행. 정리(prune)는 file_refs.seen_run 을 기준으로 하고, 연결이 없는 파일만 이 값을 쓴다
     seen_run INTEGER
 );
 CREATE INDEX IF NOT EXISTS files_page ON files(page_id);
+
+-- 연결(GLOSSARY.md): 첨부 파일이 어느 페이지에 있는지. 동기화 블록 사본을 조회하면 원본과 같은 파일이 조회되므로
+-- 파일 하나가 여러 페이지에 연결될 수 있다. 파일은 연결이 하나도 남지 않을 때 삭제한다(docs/adr/0003).
+-- 한 페이지 안에서는 파일마다 연결 하나만 기록한다(크롤러가 페이지 안의 같은 파일을 한 번만 처리한다).
+CREATE TABLE IF NOT EXISTS file_refs (
+    file_id TEXT NOT NULL,
+    page_id TEXT NOT NULL,
+    block_id TEXT,
+    property TEXT,
+    excluded INTEGER NOT NULL DEFAULT 0,  -- 이 페이지가 제외 목록에 포함되면 1
+    seen_run INTEGER,
+    PRIMARY KEY (file_id, page_id)
+);
+CREATE INDEX IF NOT EXISTS file_refs_page ON file_refs(page_id);
 
 CREATE TABLE IF NOT EXISTS chunks (
     id INTEGER PRIMARY KEY,
@@ -177,6 +193,26 @@ class Store:
         # 이전 버전의 not_pdf → invalid. 바꿀 행이 있을 때만 쓴다(MCP 조회마다 쓰기 잠금을 잡지 않도록).
         if self.db.execute("SELECT 1 FROM files WHERE status='not_pdf' LIMIT 1").fetchone():
             self.db.execute("UPDATE files SET status=? WHERE status='not_pdf'", (INVALID,))
+        # 연결 테이블이 없던 버전의 DB. 표를 만든 뒤 채우기 전에 종료되어도 다시 채우도록 완료 여부를 meta 에 기록한다.
+        # 이후 이전 버전 코드가 기록한 파일은 색인 실행을 시작할 때 link_unlinked_files 가 처리한다.
+        if self.get_meta("file_refs_ready") is None:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                if self.get_meta("file_refs_ready") is None:
+                    self.link_unlinked_files()
+                    self.set_meta("file_refs_ready", "1")
+
+    def link_unlinked_files(self) -> int:
+        """대표 페이지와의 연결이 없는 파일마다 그 연결을 만들고, 만든 개수를 돌려준다.
+
+        연결 테이블이 없던 버전의 DB, 또는 마이그레이션 뒤에 이전 버전 코드가 기록한 파일이 해당한다(이전 버전은
+        연결 없이 대표 페이지를 바꾼다). 이 코드에서는 대표 페이지를 항상 연결 중에서 고르므로 해당하는 파일이 없다.
+        그런 파일은 바뀌지 않은 대표 페이지에서 본 것으로 기록되지 않아 전체 색인의 prune 에서 지워지므로,
+        색인 실행을 시작할 때마다 호출한다. 다른 페이지의 연결은 그 페이지를 다시 스캔할 때 추가된다(docs/adr/0003)."""
+        return self.db.execute(
+            "INSERT OR IGNORE INTO file_refs(file_id,page_id,block_id,property,excluded,seen_run) "
+            "SELECT file_id, page_id, block_id, property, coalesce(status=?, 0), seen_run FROM files f "
+            "WHERE NOT EXISTS (SELECT 1 FROM file_refs r WHERE r.file_id=f.file_id AND r.page_id=f.page_id)", (EXCLUDED,)).rowcount
 
     # ---- meta ----
     def get_meta(self, key: str) -> str | None:
@@ -222,9 +258,10 @@ class Store:
                    kind: str | None, excluded: bool, run: int, max_bytes: int) -> bool:
         """스캔한 페이지에서 찾은 첨부 파일을 기록하고, 본문을 추출해야 하면 True 를 돌려준다.
 
-        True 면 호출자가 추출한 뒤 결과를 save_file 로 기록해야 한다(그 전에는 이번 실행에서 본 것으로 기록되지 않는다).
+        True 면 호출자가 추출한 뒤 결과를 save_file 로 기록해야 한다(그 전에는 파일 행이 이번 실행에서 본 것으로
+        기록되지 않는다. 연결은 먼저 기록한다).
         False 면 여기서 기록을 마쳤다:
-        - 영구 결과로 끝난 파일은 위치·이름만 갱신한다. unsupported 인데 형식(kind)이 생겼으면,
+        - 영구 결과로 끝난 파일은 연결·대표 페이지·이름만 갱신한다. unsupported 인데 형식(kind)이 생겼으면,
           too_large 인데 기록된 크기가 지금 크기 상한(max_bytes) 이하이면 다시 추출한다(크기를 모르면 다시 추출하지 않는다.
           Range 미지원 서버의 Office 파일, 텍스트 XML 상한을 넘은 Office 파일 등).
           Content-Length 없이 받다가 멈춘 PDF 는 받은 데까지의 크기가 기록되므로 상한을 올릴 때마다 한 번 다시 받는다.
@@ -232,15 +269,22 @@ class Store:
         - 제외 목록에 포함된 페이지(하위 페이지 포함)의 파일(excluded=True)은 excluded 로 기록하고 기존 구간을 지운다.
           색인 대상이 아닌 형식이어도 excluded 를 우선한다.
         - 색인 대상이 아닌 형식(kind=None)은 내려받지 않고 unsupported 로 기록한다(docs/adr/0002).
+
+        이 페이지와 파일의 연결을 기록한다. 제외 여부는 연결마다 기록하고, 제외되지 않은 연결이 하나라도 있으면
+        제외하지 않는다. 대표 페이지는 _choose_representative 가 정한다.
         """
         old = self.file(file_id)
+        if old is None:  # 처음 보는 파일. 남아 있는 연결은 추출 도중 중단된 실행이 남긴 것이므로 지운다
+            self.db.execute("DELETE FROM file_refs WHERE file_id=?", (file_id,))
+        self._link(file_id, page_id, block_id, prop, excluded, run)
+        if excluded and old is not None and self.db.execute(
+                "SELECT 1 FROM file_refs WHERE file_id=? AND excluded=0 LIMIT 1", (file_id,)).fetchone():
+            excluded = False
         if old is not None and not excluded and old["status"] in FINAL_STATUSES \
                 and not (old["status"] == UNSUPPORTED and kind) \
                 and not (old["status"] == TOO_LARGE and old["size"] is not None and old["size"] <= max_bytes):
-            self.db.execute(
-                "UPDATE files SET page_id=?, block_id=?, property=?, name=?, seen_run=? WHERE file_id=?",
-                (page_id, block_id, prop, name, run, file_id),
-            )
+            self.db.execute("UPDATE files SET name=?, seen_run=? WHERE file_id=?", (name, run, file_id))
+            self._choose_representative(file_id, page_id)
             return False
         if excluded or kind is None:
             self.save_file(file_id, page_id, block_id, prop, name, kind, None,
@@ -248,26 +292,70 @@ class Store:
             return False
         return True
 
+    def _link(self, file_id: str, page_id: str, block_id: str | None, prop: str | None, excluded: bool,
+              run: int) -> None:
+        self.db.execute(
+            """INSERT INTO file_refs(file_id,page_id,block_id,property,excluded,seen_run) VALUES (?,?,?,?,?,?)
+               ON CONFLICT(file_id,page_id) DO UPDATE SET block_id=excluded.block_id, property=excluded.property,
+                 excluded=excluded.excluded, seen_run=excluded.seen_run""",
+            (file_id, page_id, block_id, prop, int(excluded), run),
+        )
+
+    def _choose_representative(self, file_id: str, prefer_page: str | None) -> None:
+        """대표 페이지를 정한다. 제외되지 않은 연결을 우선하고, 그중 prefer_page(방금 본 페이지),
+        그다음 가장 최근에 본 연결을 고른다."""
+        r = self.db.execute(
+            "SELECT page_id, block_id, property FROM file_refs WHERE file_id=? "
+            "ORDER BY excluded, page_id IS ? DESC, seen_run DESC LIMIT 1", (file_id, prefer_page)).fetchone()
+        if r is not None:
+            self.db.execute("UPDATE files SET page_id=?, block_id=?, property=? WHERE file_id=?",
+                            (r["page_id"], r["block_id"], r["property"], file_id))
+
     def keep_page_files(self, page_id: str, run: int) -> None:
         """페이지의 첨부 파일을 모두 이번 실행에서 본 것으로 기록한다(전체 색인의 prune 에서 지우지 않는다).
-        바뀌지 않아 다시 스캔하지 않은 페이지, 스캔하지 못한 페이지(404 등)에 쓴다."""
-        self.db.execute("UPDATE files SET seen_run=? WHERE page_id=?", (run, page_id))
+        바뀌지 않아 다시 스캔하지 않은 페이지, 스캔하지 못한 페이지(404 등)에 쓴다.
+        이 페이지와의 연결만 기록한다. 대표 페이지가 다른 페이지인 파일도 해당한다."""
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute("UPDATE file_refs SET seen_run=? WHERE page_id=?", (run, page_id))
+            self.db.execute("UPDATE files SET seen_run=? WHERE file_id IN "
+                            "(SELECT file_id FROM file_refs WHERE page_id=?)", (run, page_id))
 
     def sync_page_files(self, page_id: str, present: set[str], run: int, complete: bool) -> None:
         """스캔한 페이지에 더는 없는 첨부 파일(present 에 없는 기존 파일)을 정리한다.
 
         complete=False(읽지 못한 블록이 있음)면 그 블록 안의 파일일 수 있으므로 지우지 않고 본 것으로 기록한다.
+        지우는 것은 이 페이지와의 연결이다. 파일은 다른 페이지와의 연결이 남아 있으면 유지한다(_unlink).
         """
-        gone = [r[0] for r in self.db.execute("SELECT file_id FROM files WHERE page_id=?", (page_id,))
+        gone = [r[0] for r in self.db.execute("SELECT file_id FROM file_refs WHERE page_id=?", (page_id,))
                 if r[0] not in present]
         for fid in gone:
             if complete:
-                self.delete_file(fid)
+                self._unlink(fid, page_id)
             else:
+                self.db.execute("UPDATE file_refs SET seen_run=? WHERE file_id=? AND page_id=?", (run, fid, page_id))
                 self.db.execute("UPDATE files SET seen_run=? WHERE file_id=?", (run, fid))
 
+    def _unlink(self, file_id: str, page_id: str) -> bool:
+        """연결 하나를 지운다. 남은 연결이 없으면 파일을 삭제하고 True 를 돌려준다.
+        남은 연결이 모두 제외 대상이면 excluded 로 기록하고 구간을 지운다. 대표 페이지는 남은 연결 중에서 다시 고른다."""
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute("DELETE FROM file_refs WHERE file_id=? AND page_id=?", (file_id, page_id))
+            left = self.db.execute("SELECT count(*), sum(excluded=0) FROM file_refs WHERE file_id=?",
+                                   (file_id,)).fetchone()
+            if left[0] == 0:
+                return self._delete_file_rows(file_id)
+            if not left[1]:
+                self.db.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
+                self.db.execute("UPDATE files SET status=?, size=NULL, page_count=NULL, error=NULL, indexed_at=? "
+                                "WHERE file_id=? AND status IS NOT ?", (EXCLUDED, now_iso(), file_id, EXCLUDED))
+            self._choose_representative(file_id, None)
+        return False
+
     def claim_error_retry_pages(self, now: datetime | None = None) -> Iterator[str]:
-        """일시적 오류(error) 파일이 있고 마지막 시도 후 ERROR_RETRY_HOURS 가 지난 페이지 id 를 하나씩 돌려준다.
+        """일시적 오류(error) 파일이 있고 마지막 시도 후 ERROR_RETRY_HOURS 가 지난 페이지(파일의 대표 페이지) id 를
+        하나씩 돌려준다. 파일이 여러 페이지에 연결되어 있어도 대표 페이지 하나만 다시 스캔하면 다시 추출된다.
 
         돌려주기 직전에 그 페이지 error 파일의 시도 시각을 기록한다(now 에 호출 후 지난 시간을 더한 시각).
         그래서 페이지를 다시 스캔하지 못해도(삭제·휴지통 등) ERROR_RETRY_HOURS 뒤에만 다시 돌려주고,
@@ -284,7 +372,7 @@ class Store:
             yield pid
 
     def too_large_retry_pages(self, max_bytes: int) -> list[str]:
-        """기록된 크기가 지금 크기 상한(max_bytes) 이하인 too_large 파일이 있는 페이지 id.
+        """기록된 크기가 지금 크기 상한(max_bytes) 이하인 too_large 파일의 대표 페이지 id.
         크기 상한을 올리면 바뀌지 않은 페이지의 파일도 다시 처리하도록 한다(begin_file 이 다시 추출한다).
         크기를 모르는 파일(size 가 NULL)은 다시 처리하지 않는다. 조건은 begin_file 과 같다. 바꾸면 함께 바꾼다."""
         return [r[0] for r in self.db.execute(
@@ -303,25 +391,44 @@ class Store:
                 (file_id, page_id, block_id, prop, name, kind, size, len(sections) if sections else None,
                  status, error, now_iso(), run),
             )
+            # begin_file 이 이미 연결을 기록했다. 직접 호출(테스트 등)에 대비해 없으면 만든다.
+            self.db.execute(
+                """INSERT INTO file_refs(file_id,page_id,block_id,property,excluded,seen_run) VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(file_id,page_id) DO UPDATE SET block_id=excluded.block_id,
+                     property=excluded.property, seen_run=excluded.seen_run""",
+                (file_id, page_id, block_id, prop, int(status == EXCLUDED), run),
+            )
+            self._choose_representative(file_id, page_id)
             for i, (label, text) in enumerate(sections or [], start=1):
                 c = compact(text)
                 if c:
                     self.db.execute("INSERT INTO chunks(file_id,page_no,label,text,compact) VALUES (?,?,?,?,?)",
                                     (file_id, i, label, text, c))
 
-    def delete_file(self, file_id: str) -> None:
-        with self.db:
-            self.db.execute("BEGIN")
-            self.db.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
-            self.db.execute("DELETE FROM files WHERE file_id=?", (file_id,))
+    def _delete_file_rows(self, file_id: str) -> bool:
+        """파일 행·구간·연결을 지운다. 파일 행이 있었으면 True."""
+        self.db.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
+        self.db.execute("DELETE FROM file_refs WHERE file_id=?", (file_id,))
+        return self.db.execute("DELETE FROM files WHERE file_id=?", (file_id,)).rowcount > 0
 
     def prune(self, run: int) -> tuple[int, int]:
-        """이번 전체 색인에서 보지 못한 페이지·파일을 삭제한다."""
-        gone = [r[0] for r in self.db.execute("SELECT file_id FROM files WHERE seen_run IS NOT ?", (run,))]
-        for f in gone:
-            self.delete_file(f)
+        """이번 전체 색인에서 보지 못한 연결·페이지를 지우고, 연결이 남지 않은 파일을 삭제한다."""
+        removed = 0
+        for fid, pid in self.db.execute("SELECT file_id, page_id FROM file_refs WHERE seen_run IS NOT ?",
+                                        (run,)).fetchall():
+            removed += self._unlink(fid, pid)
+        # 연결이 없는 파일(이전 버전 코드가 기록한 행 등)은 파일 자체를 이번 실행에서 보지 못했을 때만 지운다.
+        for (fid,) in self.db.execute(
+                "SELECT file_id FROM files f WHERE seen_run IS NOT ? AND NOT EXISTS "
+                "(SELECT 1 FROM file_refs r WHERE r.file_id=f.file_id)", (run,)).fetchall():
+            with self.db:
+                self.db.execute("BEGIN")
+                self._delete_file_rows(fid)
+            removed += 1
+        # 파일 행이 없는 연결: 추출 도중 중단된 실행이 남긴 것
+        self.db.execute("DELETE FROM file_refs WHERE file_id NOT IN (SELECT file_id FROM files)")
         n = self.db.execute("DELETE FROM pages WHERE seen_run IS NOT ?", (run,)).rowcount
-        return len(gone), n
+        return removed, n
 
     # ---- 조회 ----
     def path_of(self, pid: str, limit: int = 12) -> str:

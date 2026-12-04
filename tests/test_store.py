@@ -230,3 +230,24 @@ def test_claim_error_retry_pages_stamps_only_claimed_page_errors(tmp_path):
     del it  # 실행이 중간에 끝났다
     assert s.file("ok1")["indexed_at"] == ok_at  # error 파일만 시도 시각을 기록한다
     assert list(s.claim_error_retry_pages(t)) == [p for p in ("p1", "p2") if p != first]
+
+
+def test_shared_file_kept_when_scan_incomplete_and_unlinked_per_page(tmp_path):
+    s = _store(tmp_path)
+    assert _begin(s, "f1", page="p2") is False  # 다른 페이지에서도 본다(동기화 블록 사본)
+    s.sync_page_files("p1", set(), run=3, complete=False)
+    assert s.db.execute("SELECT seen_run FROM file_refs WHERE file_id='f1' AND page_id='p1'").fetchone()[0] == 3
+    s.sync_page_files("p1", set(), run=3, complete=True)
+    assert s.file("f1")["page_id"] == "p2" and s.search("대출")  # p2 와의 연결이 남아 있다
+    s.sync_page_files("p2", set(), run=3, complete=True)
+    assert s.file("f1") is None and s.search("대출") == []
+
+
+def test_stale_link_from_interrupted_extraction_is_dropped(tmp_path):
+    s = Store(tmp_path / "t.db")
+    assert _begin(s, "new", page="p1") is True  # 추출 전에 실행이 중단됨
+    assert _begin(s, "new", page="p2", excluded=True) is False
+    assert s.file("new")["status"] == EXCLUDED
+    assert [r[0] for r in s.db.execute("SELECT page_id FROM file_refs WHERE file_id='new'")] == ["p2"]
+    assert _begin(s, "other", page="p1") is True  # 이번에는 파일 행 없이 실행이 끝남
+    assert s.prune(5) == (1, 0)  # 남은 연결은 지우지만 삭제한 파일 수에는 포함하지 않는다(new 만 해당)

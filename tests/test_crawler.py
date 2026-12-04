@@ -286,6 +286,7 @@ def test_migrates_previous_schema(tmp_path):
     INSERT INTO pages VALUES ('p1','t','u','workspace',NULL,'2026-01-01','2026-01-01',1);
     INSERT INTO files VALUES ('f1','p1','b1',NULL,'a.pdf',1,1,'ok',NULL,'x',1);
     INSERT INTO files VALUES ('f2','p1','b2',NULL,'b.pdf',1,NULL,'not_pdf','PDF 아님','x',1);
+    INSERT INTO files VALUES ('f3','p1','b3',NULL,'c.pdf',1,NULL,'excluded',NULL,'x',1);
     INSERT INTO chunks(file_id,page_no,text,compact) VALUES ('f1',1,'이전 버전 본문','이전버전본문');
     """)
     db.commit()
@@ -294,7 +295,13 @@ def test_migrates_previous_schema(tmp_path):
     assert s.page("p1")["scan_version"] == 0
     assert s.file("f1")["kind"] == "pdf" and s.file("f2")["status"] == "invalid"
     assert s.search("이전 버전")[0].section_label == "1쪽"
-    Store(path)  # 두 번 열어도 문제없다
+    # 연결 테이블이 없던 버전: 파일마다 기록된 페이지로 연결을 하나씩 만든다
+    assert [tuple(r) for r in s.db.execute(
+        "SELECT file_id, page_id, block_id, excluded, seen_run FROM file_refs ORDER BY file_id")] == [
+        ("f1", "p1", "b1", 0, 1), ("f2", "p1", "b2", 0, 1), ("f3", "p1", "b3", 1, 1)]
+    s.db.execute("DELETE FROM file_refs WHERE file_id='f2'")
+    Store(path)  # 두 번 열어도 문제없고, 열 때마다 다시 채우지는 않는다(색인 실행을 시작할 때 채운다)
+    assert s.db.execute("SELECT count(*) FROM file_refs").fetchone()[0] == 2
 
 
 # ---- 리뷰 반영 ----
@@ -472,3 +479,128 @@ def test_leftover_temp_files_cleared_at_run_start(tmp_path):
     (data_dir() / "tmp" / "tmpabc.pdf").write_bytes(b"partial")  # 강제 종료로 남은 파일
     idx.run(full=True)
     assert list((data_dir() / "tmp").iterdir()) == []
+
+
+# ---- 여러 페이지에 연결된 파일(#8) ----
+def synced_setup(tmp_path):
+    """동기화 블록 원본(pa)과 사본(pb). 사본의 하위 블록은 원본과 같은 블록 id·파일 UUID 로 조회된다."""
+    n = FakeNotion()
+    n.pages = [page("pa", "2026-01-02T00:00:00.000Z"), page("pb", "2026-01-01T00:00:00.000Z")]
+    shared = [file_block("b1", FID1, "공유.pdf")]
+    n.children = {"pa": [{"id": "sa", "type": "synced_block", "has_children": True,
+                          "synced_block": {"synced_from": None}}],
+                  "pb": [{"id": "sb", "type": "synced_block", "has_children": True,
+                          "synced_block": {"synced_from": {"type": "block_id", "block_id": "sa"}}}],
+                  "sa": shared, "sb": shared}
+    downloads = []
+    store = Store(tmp_path / "i.db")
+    idx = Indexer(n, store, Settings(), http=make_http({FID1: make_pdf(["동기화 블록의 회의록"])}, downloads))
+    return n, store, idx, downloads
+
+
+def refs_of(store, fid):
+    return sorted(r[0] for r in store.db.execute("SELECT page_id FROM file_refs WHERE file_id=?", (fid,)))
+
+
+def edit(n, pid, ts):
+    """페이지를 수정한다. search 는 최근 수정 순이므로 목록 맨 앞으로 옮긴다."""
+    pg = next(p for p in n.pages if p["id"] == pid)
+    pg["last_edited_time"] = ts
+    n.pages.remove(pg)
+    n.pages.insert(0, pg)
+
+
+@pytest.mark.parametrize("removed, kept", [("pa", "pb"), ("pb", "pa")])
+def test_attachment_removed_from_one_page_stays_searchable(tmp_path, removed, kept):
+    n, store, idx, downloads = synced_setup(tmp_path)
+    idx.run(full=True)
+    assert len(downloads) == 1 and refs_of(store, FID1) == ["pa", "pb"]
+    n.children[removed] = []  # 한 페이지에서만 동기화 블록을 지움
+    edit(n, removed, "2026-01-03T00:00:00.000Z")
+    store.set_meta("last_ok_start", "2026-01-02T12:00:00Z")
+    idx.run(full=False)
+    hits = store.search("회의록")
+    assert hits and hits[0].notion_page_title == f"페이지 {kept}"  # 대표 페이지가 남은 연결로 바뀐다
+    n.children[kept] = []
+    edit(n, kept, "2026-01-04T00:00:00.000Z")
+    store.set_meta("last_ok_start", "2026-01-03T12:00:00Z")
+    idx.run(full=False)
+    assert store.file(FID1) is None and store.search("회의록") == []  # 두 페이지에서 모두 지우면 삭제
+    assert refs_of(store, FID1) == []
+
+
+def test_representative_follows_last_scanned_page(tmp_path):
+    n, store, idx, _ = synced_setup(tmp_path)
+    idx.run(full=True)
+    assert refs_of(store, FID1) == ["pa", "pb"]
+    first = store.file(FID1)["page_id"]
+    other = "pa" if first == "pb" else "pb"
+    edit(n, other, "2026-01-03T00:00:00.000Z")
+    store.set_meta("last_ok_start", "2026-01-02T12:00:00Z")
+    idx.run(full=False)
+    assert store.file(FID1)["page_id"] == other
+
+
+@pytest.mark.parametrize("trashed, kept", [("pa", "pb"), ("pb", "pa")])
+def test_trashed_page_keeps_attachment_of_other_page(tmp_path, trashed, kept):
+    n, store, idx, downloads = synced_setup(tmp_path)
+    idx.run(full=True)
+    next(p for p in n.pages if p["id"] == trashed)["in_trash"] = True
+    st = idx.run(full=True)  # 다른 페이지는 바뀌지 않아 다시 스캔하지 않는다
+    assert st.pages_scanned == 0 and st.removed_files == 0
+    hits = store.search("회의록")
+    assert hits and hits[0].notion_page_title == f"페이지 {kept}"
+    assert len(downloads) == 1 and refs_of(store, FID1) == [kept]
+    n.pages = []
+    assert idx.run(full=True).removed_files == 1
+    assert store.file(FID1) is None
+
+
+def test_attachment_indexed_while_any_linked_page_not_excluded(tmp_path):
+    n, store, idx, downloads = synced_setup(tmp_path)
+    idx.cfg = Settings(exclude_page_ids={"pa"})
+    idx.run(full=True)
+    assert store.file(FID1)["status"] == "ok" and store.file(FID1)["page_id"] == "pb"
+    edit(n, "pa", "2026-01-03T00:00:00.000Z")  # 제외 페이지를 나중에 다시 스캔해도 대표 페이지는 바뀌지 않는다
+    store.set_meta("last_ok_start", "2026-01-02T12:00:00Z")
+    idx.run(full=False)
+    assert store.file(FID1)["page_id"] == "pb" and store.search("회의록")
+    n.children["pb"] = []
+    edit(n, "pb", "2026-01-04T00:00:00.000Z")
+    store.set_meta("last_ok_start", "2026-01-03T12:00:00Z")
+    idx.run(full=False)
+    row = store.file(FID1)
+    assert (row["status"], row["page_id"]) == ("excluded", "pa") and store.search("회의록") == []
+    assert len(downloads) == 1
+
+
+def test_trashing_last_included_page_marks_file_excluded(tmp_path):
+    n, store, idx, _ = synced_setup(tmp_path)
+    idx.cfg = Settings(exclude_page_ids={"pa"})
+    idx.run(full=True)
+    next(p for p in n.pages if p["id"] == "pb")["in_trash"] = True
+    idx.run(full=True)  # prune 이 제외되지 않은 마지막 연결을 지운다
+    row = store.file(FID1)
+    assert (row["status"], row["page_id"]) == ("excluded", "pa") and store.search("회의록") == []
+
+
+def test_files_without_links_survive_full_runs(tmp_path):
+    # 마이그레이션 뒤에 이전 버전 코드가 기록한 파일(연결 없음)
+    _n, store, idx, _ = setup(tmp_path)
+    idx.run(full=True)
+    store.db.execute("DELETE FROM file_refs")
+    idx.run(full=True)
+    st = idx.run(full=True)
+    assert st.removed_files == 0 and store.search("계약서 본문") and store.search("견적서")
+    assert refs_of(store, FID1) == ["p1"]
+
+
+def test_representative_moved_by_old_code_is_linked(tmp_path):
+    # 이전 버전 코드가 사본 페이지(pb)를 스캔하면 연결 없이 대표 페이지만 pb 로 바꾼다
+    n, store, idx, _ = synced_setup(tmp_path)
+    idx.run(full=True)
+    store.db.execute("DELETE FROM file_refs WHERE page_id='pb'")
+    store.db.execute("UPDATE files SET page_id='pb'")
+    next(p for p in n.pages if p["id"] == "pa")["in_trash"] = True
+    st = idx.run(full=True)  # pb 는 바뀌지 않아 다시 스캔하지 않는다
+    assert st.removed_files == 0 and store.search("회의록") and refs_of(store, FID1) == ["pb"]

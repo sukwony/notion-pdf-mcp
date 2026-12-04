@@ -7,7 +7,8 @@
 3. 처음 보는 색인 대상 파일만 텍스트를 추출한다. PDF 는 전체를 내려받고, Office 파일은 Range 요청으로 텍스트 XML 만 받는다.
    색인 대상이 아닌 첨부 파일은 내려받지 않고 기록만 한다(docs/adr/0002).
    파일 id 는 S3 경로의 UUID 라서 같은 파일을 다시 받지 않는다.
-4. 전체 색인이 오류 없이 끝났을 때만, 이번에 보지 못한 페이지·파일을 삭제한다.
+4. 전체 색인이 오류 없이 끝났을 때만, 이번에 보지 못한 페이지·연결을 지우고 연결이 남지 않은 파일을 삭제한다.
+   파일 하나가 여러 페이지에 연결될 수 있다(동기화 블록 사본, docs/adr/0003).
 """
 
 from __future__ import annotations
@@ -373,6 +374,9 @@ class Indexer:
         completed = False
         try:
             self._clear_tmp()
+            # 이전 버전 코드가 기록한 파일에 연결을 만든다. 연결이 없으면 바뀌지 않은 페이지의 파일이 prune 에서 지워진다.
+            if n := self.s.link_unlinked_files():
+                log.info("연결이 없던 파일 %d개에 연결을 만듦", n)
             # 상한을 내리면 그 뒤에 too_large 로 기록되는 파일이 있으므로, 다시 올렸을 때 재처리하도록 기록을 낮춘다.
             if self.max_bytes < int(self.s.get_meta("too_large_retry_bytes") or 0):
                 self.s.set_meta("too_large_retry_bytes", str(self.max_bytes))
