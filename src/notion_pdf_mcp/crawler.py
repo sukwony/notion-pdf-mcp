@@ -36,6 +36,8 @@ WATERMARK_MARGIN = timedelta(hours=1)
 # 이 버전으로 전체 색인을 마칠 때까지는 증분 대신 전체 색인을 실행한다.
 # 1: 모든 첨부 파일 기록, Office 파일 색인
 SCAN_VERSION = 1
+# 페이지 블록 트리를 읽는 최대 깊이(페이지 = 1). 넘는 블록은 읽지 못한 블록으로 기록한다.
+MAX_BLOCK_DEPTH = 100
 
 
 @dataclass
@@ -155,22 +157,47 @@ class Indexer:
     # ---- 페이지 블록 스캔 ----
     def walk_blocks(self, block_id: str, page_id: str, failed: list[str] | None = None) -> Iterator[FileRef]:
         """블록 트리의 첨부 파일. failed 를 넘기면 하위 블록 하나를 읽지 못해도(400·403·404 등) 나머지를 계속 읽고
-        읽지 못한 블록을 failed 에 기록한다. 맨 위(페이지) 블록을 읽지 못하면 그대로 오류를 낸다."""
-        for b in self.n.block_children(block_id):
+        읽지 못한 블록을 failed 에 기록한다. 맨 위(페이지) 블록을 읽지 못하면 그대로 오류를 낸다.
+
+        한 페이지에서 이미 읽은 블록은 다시 읽지 않는다. 같은 원본의 동기화 블록 참조가 여럿이면 하위 블록 id 가 같고,
+        원본 안에 자기 자신의 참조 블록이 있으면 트리가 순환한다(#16). 깊이가 MAX_BLOCK_DEPTH 를 넘는 블록은
+        읽지 않고 failed 에 기록한다."""
+        seen = {block_id}
+        path = [block_id]  # 지금 읽는 블록까지의 경로. 이 안의 블록을 다시 만나면 순환이다.
+        stack = [iter(self.n.block_children(block_id))]
+        while stack:
+            try:
+                b = next(stack[-1], None)
+            except NotionError as e:
+                # 인증 오류, 재시도를 다 쓴 429·5xx 는 다른 페이지에도 해당하므로 그대로 낸다.
+                if failed is None or len(stack) == 1 or e.status == 401 or e.status == 429 or e.status >= 500:
+                    raise
+                failed.append(f"block {path[-1]}: {e}")
+                b = None
+            if b is None:
+                stack.pop()
+                path.pop()
+                continue
             ref = attachment_in_block(b, page_id)
             if ref:
                 yield ref
-            if b.get("has_children") and b.get("type") not in ("child_page", "child_database"):
+            if not b.get("has_children") or b.get("type") in ("child_page", "child_database"):
+                continue
+            bid = b["id"]
+            if bid in seen:
+                if bid in path:
+                    log.warning("페이지 %s: 블록 %s 의 하위 블록에 자기 자신이 다시 있어 더 읽지 않습니다(동기화 블록 순환)",
+                                page_id, bid)
+                continue
+            if len(stack) >= MAX_BLOCK_DEPTH:
+                msg = f"block {bid}: 깊이 {MAX_BLOCK_DEPTH} 초과"
                 if failed is None:
-                    yield from self.walk_blocks(b["id"], page_id)
-                    continue
-                try:
-                    yield from self.walk_blocks(b["id"], page_id, failed)
-                except NotionError as e:
-                    # 인증 오류, 재시도를 다 쓴 429·5xx 는 다른 페이지에도 해당하므로 그대로 낸다.
-                    if e.status == 401 or e.status == 429 or e.status >= 500:
-                        raise
-                    failed.append(f"block {b['id']}: {e}")
+                    raise RuntimeError(msg)
+                failed.append(msg)
+                continue
+            seen.add(bid)
+            path.append(bid)
+            stack.append(iter(self.n.block_children(bid)))
 
     # ---- 상위 경로(제외 목록·경로 표시) ----
     def resolve_ancestors(self, page_id: str, limit: int = 30) -> list[str]:

@@ -604,3 +604,63 @@ def test_representative_moved_by_old_code_is_linked(tmp_path):
     next(p for p in n.pages if p["id"] == "pa")["in_trash"] = True
     st = idx.run(full=True)  # pb 는 바뀌지 않아 다시 스캔하지 않는다
     assert st.removed_files == 0 and store.search("회의록") and refs_of(store, FID1) == ["pb"]
+
+
+# ---- 블록 트리의 순환과 깊이 상한(#16) ----
+def test_self_referencing_synced_block_does_not_loop(tmp_path, caplog):
+    """원본 동기화 블록 안에 자기 자신의 참조 블록이 있으면 API 는 참조 블록의 하위 블록으로 원본의 하위 블록을
+    돌려준다. 같은 블록을 다시 읽지 않고 끝내며, 페이지는 스캔 완료로 기록한다."""
+    n = FakeNotion()
+    n.pages = [page("p1", "2026-01-02T00:00:00.000Z")]
+    ref = {"id": "r1", "type": "synced_block", "has_children": True,
+           "synced_block": {"synced_from": {"type": "block_id", "block_id": "s1"}}}
+    original = [file_block("b1", FID1, "데모.pdf"), ref]
+    n.children = {"p1": [{"id": "s1", "type": "synced_block", "has_children": True,
+                          "synced_block": {"synced_from": None}}],
+                  "s1": original, "r1": original}
+    store = Store(tmp_path / "i.db")
+    idx = Indexer(n, store, Settings(), http=make_http({FID1: make_pdf(["부스 데모 구성"])}, []))
+    with caplog.at_level("WARNING", logger="notion_pdf_mcp"):
+        st = idx.run(full=True)
+    assert not st.errors and store.search("부스 데모")
+    assert n.calls <= 5  # 검색 1회 + p1·s1·r1 의 하위 블록 조회
+    assert store.page("p1")["scanned_edited"] == "2026-01-02T00:00:00.000Z"
+    assert any("r1" in r.getMessage() for r in caplog.records)
+
+
+def test_same_original_referenced_twice_is_read_once_without_warning(tmp_path, caplog):
+    """한 페이지에 같은 원본의 참조 블록이 둘 있으면 하위 블록 id 가 같다. 순환이 아니므로 경고하지 않는다."""
+    n = FakeNotion()
+    n.pages = [page("p1", "2026-01-02T00:00:00.000Z")]
+    toggle = {"id": "t1", "type": "toggle", "has_children": True, "toggle": {}}
+    shared = [toggle]
+    n.children = {"p1": [{"id": "r1", "type": "synced_block", "has_children": True, "synced_block": {}},
+                         {"id": "r2", "type": "synced_block", "has_children": True, "synced_block": {}}],
+                  "r1": shared, "r2": shared, "t1": [file_block("b1", FID1, "공유.pdf")]}
+    store = Store(tmp_path / "i.db")
+    idx = Indexer(n, store, Settings(), http=make_http({FID1: make_pdf(["공유 회의록"])}, []))
+    with caplog.at_level("WARNING", logger="notion_pdf_mcp"):
+        st = idx.run(full=True)
+    assert not st.errors and store.search("회의록")
+    assert not caplog.records
+    assert store.page("p1")["scanned_edited"] == "2026-01-02T00:00:00.000Z"
+
+
+def test_too_deep_block_tree_recorded_as_unread(tmp_path, monkeypatch):
+    """깊이 상한을 넘는 하위 블록은 읽지 않고 failed 에 기록한다. 그 위의 첨부는 색인하고 페이지는 스캔 완료로
+    기록하지 않는다."""
+    monkeypatch.setattr("notion_pdf_mcp.crawler.MAX_BLOCK_DEPTH", 3)
+    n = FakeNotion()
+    n.pages = [page("p1", "2026-01-02T00:00:00.000Z")]
+
+    def toggle(i):
+        return {"id": f"t{i}", "type": "toggle", "has_children": True, "toggle": {}}
+    n.children = {"p1": [file_block("b1", FID1, "위.pdf"), toggle(1)], "t1": [toggle(2)], "t2": [toggle(3)],
+                  "t3": [toggle(4)], "t4": [file_block("b2", FID2, "아래.pdf")]}
+    store = Store(tmp_path / "i.db")
+    files = {FID1: make_pdf(["위쪽 첨부"]), FID2: make_pdf(["아래쪽 첨부"])}
+    idx = Indexer(n, store, Settings(), http=make_http(files, []))
+    st = idx.run(full=True)
+    assert store.search("위쪽") and not store.search("아래쪽")
+    assert any("t3" in e for e in st.errors)
+    assert store.page("p1")["scanned_edited"] in (None, "")
