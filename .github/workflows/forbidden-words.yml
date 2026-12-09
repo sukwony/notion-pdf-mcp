@@ -1,0 +1,45 @@
+name: forbidden-words
+
+# 저장소 secret FORBIDDEN_PATTERN(Perl 정규식, 대소문자 무시)과 맞는 내용이
+# 커밋 작성자·커미터 이메일, 커밋 메시지, 파일에 있으면 실패한다.
+# 로그에는 일치한 내용을 출력하지 않고 위치(커밋·파일 이름)만 출력한다.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      PATTERN: ${{ secrets.FORBIDDEN_PATTERN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 검사
+        run: |
+          if [ -z "$PATTERN" ]; then
+            echo "::notice::FORBIDDEN_PATTERN 을 읽을 수 없어 건너뜁니다(fork 에서 올린 PR). main 에 push 될 때 검사합니다."
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          else
+            range="HEAD"
+          fi
+          fail=0
+          for c in $(git rev-list "$range"); do
+            if git log -1 --format='%ae%n%ce%n%B' "$c" | grep -q -i -P "$PATTERN"; then
+              echo "::error::금지어가 들어간 커밋: $c (이메일 또는 메시지)"
+              fail=1
+            fi
+          done
+          files=$(git grep -l -I -i -P "$PATTERN" || true)
+          if [ -n "$files" ]; then
+            echo "::error::금지어가 들어간 파일이 있습니다."
+            echo "$files"
+            fail=1
+          fi
+          exit $fail
